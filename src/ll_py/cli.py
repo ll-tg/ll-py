@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+
+def _runtime_options(config: dict[str, Any]) -> dict[str, Any]:
+    listen = config.get("listen", "127.0.0.1:8080")
+    host, port = listen.rsplit(":", 1)
+    tls_config = config.get("tls", {})
+    tls = tls_config if tls_config.get("enabled", False) else None
+    return {
+        "mode": config.get("mode")
+        or os.environ.get("LL_PY_MODE")
+        or os.environ.get("LAZYGRAM_MODE", "polling"),
+        "host": host,
+        "port": int(port),
+        "webhook_path": config.get("webhook_path", "/telegram/webhook"),
+        "tls": tls,
+    }
+
+
+def _execute_entrypoint(
+    path: str, argv: list[str], config: dict[str, Any] | None = None
+) -> int:
+    """Execute a bot file, then start its exported ``bot`` or ``build_bot(config)``."""
+    entrypoint = Path(path)
+    if not entrypoint.is_file():
+        raise FileNotFoundError(f"entrypoint not found: {path}")
+
+    source = entrypoint.read_text(encoding="utf-8")
+    from .shortest import looks_like_source
+
+    if looks_like_source(source):
+        forwarded, grants = _shortest_args(argv)
+        return _execute_shortest(
+            entrypoint, source, dict(config or {}), forwarded, grants
+        )
+    code = compile(source, str(entrypoint), "exec")
+    from .bot import Bot
+
+    config = dict(config or {})
+    injected = {
+        "__name__": "__main__",
+        "__file__": str(entrypoint),
+        "__package__": None,
+        "Bot": Bot,
+        "argparse": argparse,
+        "config": config,
+        "os": os,
+        "tomllib": tomllib,
+    }
+    previous_argv = sys.argv
+    sys.argv = [str(entrypoint), *argv]
+    try:
+        exec(code, injected, injected)
+        bot = injected.get("bot")
+        if bot is None:
+            builder = injected.get("build_bot")
+            if not callable(builder):
+                raise ValueError(
+                    "entrypoint must define a bot object or build_bot(config)"
+                )
+            bot = builder(config)
+        run = getattr(bot, "run", None)
+        if not callable(run):
+            raise ValueError("entrypoint bot must provide a callable run() method")
+        run(**_runtime_options(config))
+    finally:
+        sys.argv = previous_argv
+    return 0
+
+
+def _shortest_args(argv: list[str]) -> tuple[list[str], set[str]]:
+    """Remove CLI-only options from DSL execution arguments."""
+    remaining: list[str] = []
+    grants: set[str] = set()
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--config":
+            if index + 1 >= len(argv):
+                raise ValueError("--config requires a path")
+            index += 2
+            continue
+        if arg.startswith("--config="):
+            if not arg.partition("=")[2]:
+                raise ValueError("--config requires a path")
+            index += 1
+            continue
+        if arg == "--allow-block":
+            if index + 1 >= len(argv) or not argv[index + 1]:
+                raise ValueError("--allow-block requires language:name")
+            grants.add(argv[index + 1])
+            index += 2
+            continue
+        if arg.startswith("--allow-block="):
+            value = arg.partition("=")[2]
+            if not value:
+                raise ValueError("--allow-block requires language:name")
+            grants.add(value)
+            index += 1
+            continue
+        remaining.append(arg)
+        index += 1
+    if remaining:
+        raise ValueError(
+            "raw DSL entrypoints do not accept positional script arguments"
+        )
+    return remaining, grants
+
+
+def _execute_shortest(
+    entrypoint: Path,
+    source: str,
+    config: dict[str, Any],
+    argv: list[str],
+    cli_grants: set[str],
+) -> int:
+    from .bot import Bot
+    from .shortest import BUILTIN_SCHEMA, parse, register
+
+    program = parse(source)
+    security_config = config.get("security", {})
+    security_grants = (
+        security_config.get("allow_blocks", [])
+        if isinstance(security_config, dict)
+        else []
+    )
+    configured = config.get("allow_blocks", security_grants)
+    if isinstance(configured, str):
+        configured = [configured]
+    grants = set(cli_grants) | {item for item in configured if isinstance(item, str)}
+    telegram = config.get("telegram", {})
+    token = telegram.get("token") or os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise ValueError("set telegram.token or TELEGRAM_BOT_TOKEN")
+    file_root = telegram.get("file_root") or str(entrypoint.resolve().parent)
+    bot = Bot.from_token(
+        token,
+        api_base=telegram.get("api_base", "https://api.telegram.org"),
+        api_timeout=telegram.get("api_timeout", 30.0),
+        rate_limit_per_second=telegram.get("rate_limit_per_second", 30.0),
+        api_retry_attempts=telegram.get("api_retry_attempts", 2),
+        api_retry_base=telegram.get("api_retry_base", 0.5),
+        file_root=file_root,
+        schema=BUILTIN_SCHEMA,
+        polling_timeout=telegram.get("polling_timeout", 25),
+        polling_offset_path=telegram.get("polling_offset_path"),
+        workers=config.get("workers", 9),
+        queue_capacity=config.get("queue_capacity", 1024),
+        spool_path=config.get("spool_path"),
+        dead_letter_path=config.get("dead_letter_path"),
+        dead_letter_max_bytes=config.get("dead_letter_max_bytes", 0),
+        metrics_path=config.get("metrics_path", "/metrics"),
+        retry_base_seconds=config.get("retry_base_seconds", 2.0),
+        max_retries=config.get("max_retries", 5),
+        webhook_secret=config.get("webhook_secret"),
+        shutdown_timeout=config.get("shutdown_timeout", 10.0),
+        lease=_lease_from_config(config),
+        dedup_window_seconds=float(config.get("dedup_window_seconds", 600.0)),
+    )
+    register(bot, program, source_dir=entrypoint.resolve().parent, allow_blocks=grants)
+    bot.run(**_runtime_options(config))
+    return 0
+
+
+def _load_config(config_path: str | None) -> dict[str, Any]:
+    if not config_path:
+        return {}
+    with open(config_path, "rb") as fh:
+        return tomllib.load(fh)
+
+
+def _run_default(config_path: str | None) -> int:
+    cfg = _load_config(config_path)
+    token = cfg.get("telegram", {}).get("token") or os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise ValueError("set telegram.token or TELEGRAM_BOT_TOKEN")
+    telegram = cfg.get("telegram", {})
+    tls = cfg.get("tls") if cfg.get("tls", {}).get("enabled", False) else None
+    from .bot import Bot
+
+    bot = Bot.from_token(
+        token,
+        api_base=telegram.get("api_base", "https://api.telegram.org"),
+        api_timeout=telegram.get("api_timeout", 30.0),
+        rate_limit_per_second=telegram.get("rate_limit_per_second", 30.0),
+        api_retry_attempts=telegram.get("api_retry_attempts", 2),
+        api_retry_base=telegram.get("api_retry_base", 0.5),
+        file_root=telegram.get("file_root"),
+        polling_timeout=telegram.get("polling_timeout", 25),
+        polling_offset_path=telegram.get("polling_offset_path"),
+        workers=cfg.get("workers", 9),
+        queue_capacity=cfg.get("queue_capacity", 1024),
+        spool_path=cfg.get("spool_path"),
+        dead_letter_path=cfg.get("dead_letter_path"),
+        dead_letter_max_bytes=cfg.get("dead_letter_max_bytes", 0),
+        metrics_path=cfg.get("metrics_path", "/metrics"),
+        retry_base_seconds=cfg.get("retry_base_seconds", 2.0),
+        max_retries=cfg.get("max_retries", 5),
+        webhook_secret=cfg.get("webhook_secret"),
+        shutdown_timeout=cfg.get("shutdown_timeout", 10.0),
+        lease=_lease_from_config(cfg),
+        dedup_window_seconds=float(cfg.get("dedup_window_seconds", 600.0)),
+    )
+    from .examples import install_default_routes
+
+    install_default_routes(bot)
+    listen = cfg.get("listen", "127.0.0.1:8080")
+    bot.run(
+        mode=cfg.get("mode", "polling"),
+        host=listen.rsplit(":", 1)[0],
+        port=int(listen.rsplit(":", 1)[1]),
+        webhook_path=cfg.get("webhook_path", "/telegram/webhook"),
+        tls=tls,
+    )
+    return 0
+
+
+def _lease_from_config(config: dict[str, Any]):
+    cluster = config.get("cluster", {})
+    if not isinstance(cluster, dict) or not cluster.get("lease_path"):
+        return None
+    from .coordination import LeaseCoordinator
+    return LeaseCoordinator(cluster["lease_path"], cluster.get("node_id"), float(cluster.get("lease_ttl_seconds", 15.0)))
+
+
+def _config_from_args(config_path: str | None, forwarded: list[str]) -> str | None:
+    """Find --config before or after the entrypoint while preserving its argv."""
+    if config_path:
+        return config_path
+    for index, arg in enumerate(forwarded):
+        if arg == "--config":
+            if index + 1 >= len(forwarded):
+                raise ValueError("--config requires a path")
+            return forwarded[index + 1]
+        if arg.startswith("--config="):
+            value = arg.partition("=")[2]
+            if not value:
+                raise ValueError("--config requires a path")
+            return value
+    return None
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="lazygram")
+    p.add_argument("--config")
+    p.add_argument(
+        "--allow-block",
+        action="append",
+        default=[],
+        metavar="LANG:NAME",
+        help="grant a native source block (repeat for multiple blocks)",
+    )
+    p.add_argument("target", nargs="?", default="run")
+    p.add_argument("entrypoint_args", nargs=argparse.REMAINDER)
+    args = p.parse_args(argv)
+    if args.target == "api-schema-check":
+        from .api import fetch_schema
+
+        schema = fetch_schema()
+        methods = schema.get("methods", {})
+        print(f"remote schema valid: {schema.get('version')} ({len(methods)} methods)")
+        return 0
+    if args.target == "run":
+        try:
+            return _run_default(args.config)
+        except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
+            p.error(str(exc))
+
+    forwarded = list(args.entrypoint_args)
+    if args.config:
+        forwarded = ["--config", args.config, *forwarded]
+    try:
+        config = _load_config(_config_from_args(args.config, forwarded))
+        if args.allow_block:
+            forwarded = [
+                *forwarded,
+                *(
+                    item
+                    for grant in args.allow_block
+                    for item in ("--allow-block", grant)
+                ),
+            ]
+        return _execute_entrypoint(args.target, forwarded, config)
+    except (
+        OSError,
+        RuntimeError,
+        SyntaxError,
+        tomllib.TOMLDecodeError,
+        ValueError,
+    ) as exc:
+        p.error(str(exc))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
