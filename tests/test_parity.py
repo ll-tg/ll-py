@@ -134,6 +134,28 @@ class PythonParityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sendDocument.*50 MiB"):
                 _validate_multipart_sizes("sendDocument", {"document": document})
 
+    def test_upload_reads_are_anchored_and_symlink_paths_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            original = root / "photo.jpg"
+            original.write_bytes(b"original bytes")
+            client = TelegramClient("test-token", schema=SCHEMA, file_root=directory)
+
+            uploaded = client._safe_upload_path("photo.jpg")
+            original.unlink()
+            original.write_bytes(b"replacement bytes")
+            body, _ = client._multipart({}, {"photo": uploaded})
+            self.assertIn(b"original bytes", body)
+            self.assertNotIn(b"replacement bytes", body)
+
+            secret = Path(outside) / "secret.txt"
+            secret.write_text("outside", encoding="utf-8")
+            (root / "outside-link").symlink_to(secret)
+            (root / "nested-link").symlink_to(outside, target_is_directory=True)
+            for path in ("outside-link", "nested-link/secret.txt"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "symlink"):
+                    client._safe_upload_path(path)
+
     def test_telegram_response_body_is_bounded(self):
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):

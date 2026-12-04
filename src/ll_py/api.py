@@ -6,8 +6,10 @@ import json
 import ipaddress
 import math
 import mimetypes
+import os
 import re
 import ssl
+import stat
 import threading
 import time
 import urllib.error
@@ -282,14 +284,19 @@ def _validate_commands(items: Any) -> None:
                 )
 
 
-def _validate_multipart_sizes(method: str, files: dict[str, Path]) -> None:
+def _validate_multipart_sizes(
+    method: str, files: dict[str, Path | tuple[str, bytes]]
+) -> None:
     """Enforce Telegram's documented per-attachment multipart limits."""
     limit = 10 * 1024 * 1024 if method == "sendPhoto" else 50 * 1024 * 1024
-    for name, path in files.items():
-        try:
-            size = path.stat().st_size
-        except OSError as exc:
-            raise ValueError(f"Telegram {method} attachment {name!r} is unreadable") from exc
+    for name, upload in files.items():
+        if isinstance(upload, tuple):
+            size = len(upload[1])
+        else:
+            try:
+                size = upload.stat().st_size
+            except OSError as exc:
+                raise ValueError(f"Telegram {method} attachment {name!r} is unreadable") from exc
         if size > limit:
             raise ValueError(
                 f"Telegram {method} attachment {name!r} exceeds the {limit // (1024 * 1024)} MiB multipart limit"
@@ -788,7 +795,7 @@ class TelegramClient:
         params = normalize_aliases(params)
         url = f"{self.api_base.rstrip('/')}/bot{self.token}/{method}"
         values: dict[str, Any] = {}
-        files: dict[str, Path] = {}
+        files: dict[str, tuple[str, bytes]] = {}
 
         def nested(value: Any) -> Any:
             if isinstance(value, Path) or (
@@ -908,7 +915,7 @@ class TelegramClient:
         except OSError:
             return False
 
-    def _safe_upload_path(self, value: str | Path) -> Path:
+    def _safe_upload_path(self, value: str | Path) -> tuple[str, bytes]:
         if self.file_root is None:
             raise ValueError("local uploads require a configured file_root")
         supplied = Path(value)
@@ -916,20 +923,53 @@ class TelegramClient:
             raise ValueError(
                 "upload path is outside configured file_root or uses directory traversal"
             )
+        parts = tuple(part for part in supplied.parts if part not in ("", "."))
+        if not parts:
+            raise ValueError("upload path must name a file beneath configured file_root")
+        if not hasattr(os, "O_NOFOLLOW") or os.open not in getattr(os, "supports_dir_fd", set()):
+            raise ValueError("secure local uploads require dir_fd and O_NOFOLLOW support")
         root = Path(self.file_root).resolve()
-        path = (root / supplied).resolve()
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+        nofollow = os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        opened_dirs: list[int] = []
+        root_fd = os.open(root, directory_flags)
+        opened_dirs.append(root_fd)
         try:
-            path.relative_to(root)
-        except ValueError as exc:
-            raise ValueError("upload path is outside configured file_root") from exc
-        if not path.is_file():
-            raise ValueError(f"upload is not a regular file: {path}")
-        if path.stat().st_size > 16 * 1024 * 1024:
-            raise ValueError("upload exceeds the 16 MiB limit")
-        return path
+            parent_fd = root_fd
+            for component in parts[:-1]:
+                parent_fd = os.open(
+                    component, directory_flags | os.O_NOFOLLOW, dir_fd=parent_fd
+                )
+                opened_dirs.append(parent_fd)
+            file_fd = os.open(parts[-1], os.O_RDONLY | nofollow, dir_fd=parent_fd)
+            try:
+                info = os.fstat(file_fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("upload is not a regular file")
+                limit = 16 * 1024 * 1024
+                if info.st_size > limit:
+                    raise ValueError("upload exceeds the 16 MiB limit")
+                chunks = bytearray()
+                while len(chunks) <= limit:
+                    block = os.read(file_fd, min(1024 * 1024, limit + 1 - len(chunks)))
+                    if not block:
+                        break
+                    chunks.extend(block)
+                if len(chunks) > limit:
+                    raise ValueError("upload exceeds the 16 MiB limit")
+                return parts[-1], bytes(chunks)
+            finally:
+                os.close(file_fd)
+        except OSError as exc:
+            raise ValueError("upload path is unreadable, non-regular, or crosses a symlink") from exc
+        finally:
+            for directory_fd in reversed(opened_dirs):
+                os.close(directory_fd)
 
     @staticmethod
-    def _multipart(values: dict[str, Any], files: dict[str, Path]) -> tuple[bytes, str]:
+    def _multipart(
+        values: dict[str, Any], files: dict[str, Path | tuple[str, bytes]]
+    ) -> tuple[bytes, str]:
         boundary = "lazygram-" + uuid.uuid4().hex
         chunks = []
         for key, value in values.items():
@@ -940,21 +980,25 @@ class TelegramClient:
             chunks += [
                 f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
             ]
-        for key, path in files.items():
+        for key, upload in files.items():
             if any(char in key for char in '\r\n"\\'):
                 raise ValueError(
                     "multipart parameter names cannot contain header control characters"
                 )
-            mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            if isinstance(upload, tuple):
+                upload_name, upload_bytes = upload
+            else:
+                upload_name, upload_bytes = upload.name, upload.read_bytes()
+            mime = mimetypes.guess_type(upload_name)[0] or "application/octet-stream"
             filename = (
-                path.name.replace("\\", "_")
+                upload_name.replace("\\", "_")
                 .replace('"', "_")
                 .replace("\r", "_")
                 .replace("\n", "_")
             )
             chunks += [
                 f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"; filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n'.encode(),
-                path.read_bytes(),
+                upload_bytes,
                 b"\r\n",
             ]
         chunks.append(f"--{boundary}--\r\n".encode())
