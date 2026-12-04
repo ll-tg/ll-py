@@ -1451,10 +1451,23 @@ class Bot:
                 offset = int(self.storage.get(self.polling_offset_key) or 0)
             except (TypeError, ValueError):
                 offset = 0
-        try:
-            await asyncio.to_thread(self.api.deleteWebhook, drop_pending_updates=False)
-        except Exception:
-            pass
+        backoff = min(max(self.retry_base_seconds, 0.05), 30.0)
+        while not self._stop.is_set():
+            try:
+                await asyncio.to_thread(
+                    self.api.deleteWebhook, drop_pending_updates=False
+                )
+                break
+            except Exception:
+                # Do not start polling while Telegram may still have a webhook
+                # configured; keep retrying, but allow shutdown to interrupt backoff.
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=backoff)
+                except asyncio.TimeoutError:
+                    pass
+                backoff = min(backoff * 2, 30.0)
+        if self._stop.is_set():
+            return
         while not self._stop.is_set():
             try:
                 updates = await asyncio.to_thread(

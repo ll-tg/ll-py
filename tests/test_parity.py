@@ -737,6 +737,61 @@ class PythonParityTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_polling_retries_webhook_clear_before_requesting_updates(self):
+        async def run():
+            calls = []
+            holder = {}
+            loop = asyncio.get_running_loop()
+
+            class PollAPI:
+                def __init__(self):
+                    self.clear_attempts = 0
+
+                def deleteWebhook(self, **_kwargs):
+                    calls.append("deleteWebhook")
+                    self.clear_attempts += 1
+                    if self.clear_attempts == 1:
+                        raise RuntimeError("temporary Telegram error")
+                    return True
+
+                def getUpdates(self, **_kwargs):
+                    calls.append("getUpdates")
+                    loop.call_soon_threadsafe(holder["bot"].stop)
+                    return []
+
+            api = PollAPI()
+            bot = Bot(api, retry_base_seconds=0.01)
+            holder["bot"] = bot
+            await asyncio.wait_for(bot._poll(), timeout=2)
+            self.assertEqual(calls, ["deleteWebhook", "deleteWebhook", "getUpdates"])
+            self.assertEqual(api.clear_attempts, 2)
+
+        asyncio.run(run())
+
+    def test_polling_shutdown_interrupts_webhook_clear_backoff(self):
+        async def run():
+            clear_called = threading.Event()
+            calls = []
+
+            class UnavailableAPI:
+                def deleteWebhook(self, **_kwargs):
+                    calls.append("deleteWebhook")
+                    clear_called.set()
+                    raise RuntimeError("Telegram unavailable")
+
+                def getUpdates(self, **_kwargs):
+                    calls.append("getUpdates")
+                    raise AssertionError("polling started before webhook removal")
+
+            bot = Bot(UnavailableAPI(), retry_base_seconds=30)
+            poll = asyncio.create_task(bot._poll())
+            self.assertTrue(await asyncio.to_thread(clear_called.wait, 1))
+            bot.stop()
+            await asyncio.wait_for(poll, timeout=1)
+            self.assertEqual(calls, ["deleteWebhook"])
+
+        asyncio.run(run())
+
     def test_shared_queue_routes_retries_and_recovers_unacknowledged_work(self):
         with tempfile.TemporaryDirectory() as directory:
             backend = FileSharedQueueBackend(directory)

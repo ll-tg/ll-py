@@ -33,6 +33,7 @@ This matrix records the Python implementation's current feature coverage and ver
 | Per-client outbound request pacing | Implemented; default 30 requests/second; zero disables; independent client instances | API client limiter and API docs |
 | API failure metadata and transport token redaction | Telegram code/description/retry-after/migration ID exposed; transport text redacts token | API client; structured errors regression test |
 | Automatic Telegram API retries | Not implemented | Single-attempt behavior in `TelegramClient._request` |
+| Polling startup webhook clear | Implemented; retries `deleteWebhook` before `getUpdates` with cancellation-aware exponential backoff capped at 30 seconds | `test_polling_retries_webhook_clear_before_requesting_updates` |
 | Telegram multipart per-attachment method limits and bounded response bodies | Implemented | `test_multipart_attachment_limits_match_telegram_method_semantics`, `test_telegram_response_body_is_bounded` |
 | ACL-backed inbound `telegram.receive` authorization | Implemented; audit/ACL failures fail closed | `test_bot_acl_gates_telegram_update_admission_and_audits` |
 | Readiness requires all workers and active transport | Implemented for webhook and polling modes | `test_readiness_requires_every_worker_and_the_selected_transport` |

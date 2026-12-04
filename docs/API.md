@@ -67,4 +67,4 @@ The bundled shortest-syntax schema supplies all supported slash routes and valid
 
 ### Telegram API retry behavior
 
-Telegram and transport failures are not retried automatically; the client makes one attempt and surfaces errors. `TelegramAPIError` exposes `error_code`, `description`, `retry_after`, and `migrate_to_chat_id` where supplied by Telegram. Transport exception text redacts the bot token. Legacy `api_retry_attempts`/`api_retry_base` constructor/configuration knobs are retained for source compatibility but do not enable retries.
+The API client makes one attempt and surfaces Telegram or transport failures; `TelegramAPIError` exposes `error_code`, `description`, `retry_after`, and `migrate_to_chat_id` where supplied by Telegram. The polling runtime is a specific exception: it retries `deleteWebhook` with cancellation-aware exponential backoff capped at 30 seconds and does not call `getUpdates` until webhook removal succeeds. Transport exception text redacts the bot token. Legacy `api_retry_attempts`/`api_retry_base` constructor/configuration knobs are retained for source compatibility but do not enable general API-call retries.
