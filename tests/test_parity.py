@@ -15,10 +15,10 @@ from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
 from pathlib import Path
 
-from ll_py.api import TelegramClient, media_group, poll_options
+from ll_py.api import TelegramAPIError, TelegramClient, _validate_multipart_sizes, media_group, poll_options
 from ll_py.bot import Bot
 from ll_py.schema_validation import normalize_aliases
-from ll_py.shortest import ShortestSyntaxError, parse, register
+from ll_py.shortest import BUILTIN_SCHEMA, ShortestSyntaxError, canonical_route_map, parse, register
 from ll_py.security import ACL, AuditLog, BucketRateLimiter
 from ll_py.scheduler import IntervalScheduler
 from ll_py.coordination import LeaseCoordinator
@@ -113,6 +113,53 @@ class LeaseProbe:
 
 
 class PythonParityTests(unittest.TestCase):
+    def test_multipart_attachment_limits_match_telegram_method_semantics(self):
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as directory:
+            photo = Path(directory) / "photo"
+            document = Path(directory) / "document"
+            photo.write_bytes(b"x")
+            document.write_bytes(b"x")
+            _validate_multipart_sizes("sendPhoto", {"photo": photo})
+            _validate_multipart_sizes("sendDocument", {"document": document})
+
+            # Sparse files exercise the boundaries without allocating large buffers.
+            with photo.open("wb") as handle:
+                handle.truncate(10 * 1024 * 1024 + 1)
+            with self.assertRaisesRegex(ValueError, "sendPhoto.*10 MiB"):
+                _validate_multipart_sizes("sendPhoto", {"photo": photo})
+            with document.open("wb") as handle:
+                handle.truncate(50 * 1024 * 1024 + 1)
+            with self.assertRaisesRegex(ValueError, "sendDocument.*50 MiB"):
+                _validate_multipart_sizes("sendDocument", {"document": document})
+
+    def test_telegram_response_body_is_bounded(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b" " * (8 * 1024 * 1024 + 1))
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = TelegramClient(
+                "test-token", api_base=f"http://127.0.0.1:{server.server_port}",
+                schema=SCHEMA, rate_limit_per_second=0,
+            )
+            with self.assertRaisesRegex(TelegramAPIError, "exceeds the 8 MiB"):
+                client.call("sendMessage", chat_id=4, text="bounded")
+        finally:
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+
     def test_api_get_form_checked_calls_and_structured_errors(self):
         received = []
 
@@ -238,6 +285,27 @@ class PythonParityTests(unittest.TestCase):
         program = parse('/start "Hello {chat_id}"\ntext "Echo {text}"', schema=SCHEMA)
         self.assertEqual([route.pattern for route in program.routes], ["/start", "text"])
         self.assertEqual(program.routes[0].values, ("Hello {chat_id}",))
+
+    def test_every_bundled_method_free_api_route_resolves(self):
+        methods = BUILTIN_SCHEMA["methods"]
+        routes = canonical_route_map(BUILTIN_SCHEMA)
+        expected_method_count = len(methods) - 2  # event answers are direct event forms
+        self.assertEqual(len(routes), expected_method_count)
+        client = TelegramClient("test-token", schema=BUILTIN_SCHEMA)
+        for route, method in routes.items():
+            with self.subTest(route=route):
+                self.assertEqual(client.method_for_route(route), method)
+
+    def test_checked_in_raw_shortest_examples_parse(self):
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        for name in (
+            "shortest-syntax-bot.py",
+            "shortest_dsl_bot.py",
+            "shortest_features_bot.py",
+        ):
+            with self.subTest(example=name):
+                program = parse((examples / name).read_text(encoding="utf-8"))
+                self.assertGreater(len(program.routes), 0)
 
     def test_shortest_pipe_in_quoted_values_is_not_a_media_sequence(self):
         program = parse(
@@ -527,6 +595,26 @@ class PythonParityTests(unittest.TestCase):
         self.assertTrue(acl.check("operator", "updates.read"))
         self.assertFalse(acl.check("guest", "updates.read"))
         self.assertEqual([entry.decision for entry in audit.snapshot()], ["allowed", "blocked"])
+
+    def test_bot_acl_gates_telegram_update_admission_and_audits(self):
+        audit = AuditLog()
+        acl = ACL(audit)
+        bot = Bot(FakeAPI(), acl=acl)
+        update = {"update_id": 52, "message": {"chat": {"id": 4}, "text": "hello"}}
+        self.assertIsNone(asyncio.run(bot._prepare_update(update)))
+        self.assertEqual(audit.snapshot()[-1].decision, "blocked")
+
+        acl.grant("telegram", "telegram.receive")
+        self.assertEqual(asyncio.run(bot._prepare_update(update),), update)
+        self.assertEqual(audit.snapshot()[-1].decision, "allowed")
+
+        class BrokenAudit:
+            def record(self, *_args):
+                raise OSError("audit storage unavailable")
+
+        fail_closed = Bot(FakeAPI(), acl=ACL(BrokenAudit()))
+        self.assertIsNone(asyncio.run(fail_closed._prepare_update(update)))
+        self.assertEqual(fail_closed.metrics._values["policy_rejected_total"], 1)
 
     def test_lease_excludes_other_owner_and_releases(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -834,6 +922,45 @@ class PythonParityTests(unittest.TestCase):
                     if request_thread is not None:
                         request_thread.join(3)
                     server.shutdown()
+
+    def test_readiness_requires_every_worker_and_the_selected_transport(self):
+        from types import SimpleNamespace
+        from ll_py.server import WebhookServer
+
+        class Task:
+            def __init__(self, finished=False):
+                self.finished = finished
+
+            def done(self):
+                return self.finished
+
+        stop = threading.Event()
+        bot = SimpleNamespace(
+            _stop=stop,
+            _tasks=[Task(), Task()],
+            _runtime_mode="webhook",
+            _poll_task=None,
+            webhook_secret=None,
+            metrics_path="/metrics",
+        )
+        server = WebhookServer(bot, "127.0.0.1", 0, "/hook")
+        alive = threading.Event()
+        server.thread = threading.Thread(target=alive.wait, daemon=True)
+        server.thread.start()
+        try:
+            self.assertTrue(server._is_ready())
+            bot._tasks[1].finished = True
+            self.assertFalse(server._is_ready())
+            bot._tasks[1].finished = False
+            bot._runtime_mode = "polling"
+            self.assertFalse(server._is_ready())
+            bot._poll_task = Task()
+            self.assertTrue(server._is_ready())
+            stop.set()
+            self.assertFalse(server._is_ready())
+        finally:
+            alive.set()
+            server.thread.join(1)
 
     def test_middleware_and_duplicate_admission(self):
         bot = Bot(FakeAPI(), update_middleware=lambda update: update)

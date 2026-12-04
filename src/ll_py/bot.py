@@ -858,6 +858,7 @@ class Bot:
         self._reload_hooks = []
         self._tasks: list[asyncio.Task] = []
         self._server = None
+        self._runtime_mode = None
         self._poll_task = None
         self._lease_task = None
         self._shared_queue_task = None
@@ -1127,6 +1128,15 @@ class Bot:
                     return reject(error=True)
                 transformed = mediated
 
+        if self.acl is not None:
+            try:
+                if not self.acl.check("telegram", "telegram.receive"):
+                    return reject()
+            except Exception:
+                # ACL and its audit sink are part of the admission boundary;
+                # operational failures must never turn into implicit grants.
+                return reject(error=True)
+
         if self.authorize is not None:
             try:
                 # The explicit authorize hook mirrors the reference input
@@ -1193,8 +1203,10 @@ class Bot:
         if mode not in {"polling", "webhook"}:
             raise ValueError("mode must be 'polling' or 'webhook'")
         self._stop.clear()
+        self._runtime_mode = mode
         if mode == "polling" and self.lease is not None:
             if not self.lease.acquire():
+                self._runtime_mode = None
                 raise RuntimeError("another runtime currently owns the polling lease")
             self._lease_acquired = True
         try:
@@ -1247,6 +1259,7 @@ class Bot:
             self._lease_task = None
             self._shared_queue_task = None
             self._server = None
+            self._runtime_mode = None
             if self._lease_acquired:
                 self.lease.release()
                 self._lease_acquired = False
@@ -1297,6 +1310,7 @@ class Bot:
         if self._lease_acquired:
             self.lease.release()
             self._lease_acquired = False
+        self._runtime_mode = None
 
     async def _drain_shared_queue(self):
         while not self._stop.is_set():

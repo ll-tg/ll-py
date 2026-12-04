@@ -28,6 +28,7 @@ _SCHEMA_CACHE_SECONDS = 3600.0
 _SCHEMA_MAX_BYTES = 16 * 1024 * 1024
 _SCHEMA_MAX_ENTRIES = 20_000
 _SCHEMA_MAX_FIELDS = 100_000
+_TELEGRAM_RESPONSE_MAX_BYTES = 8 * 1024 * 1024
 
 
 def _load_bundled_schema() -> dict[str, Any]:
@@ -279,6 +280,20 @@ def _validate_commands(items: Any) -> None:
                 raise ValueError(
                     f"Telegram command {name} must contain {minimum}..{maximum} characters"
                 )
+
+
+def _validate_multipart_sizes(method: str, files: dict[str, Path]) -> None:
+    """Enforce Telegram's documented per-attachment multipart limits."""
+    limit = 10 * 1024 * 1024 if method == "sendPhoto" else 50 * 1024 * 1024
+    for name, path in files.items():
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise ValueError(f"Telegram {method} attachment {name!r} is unreadable") from exc
+        if size > limit:
+            raise ValueError(
+                f"Telegram {method} attachment {name!r} exceeds the {limit // (1024 * 1024)} MiB multipart limit"
+            )
 
 
 def _validate_file_reference(value: str, name: str) -> None:
@@ -801,6 +816,7 @@ class TelegramClient:
             else:
                 values[key] = self._encode(value)
         if files:
+            _validate_multipart_sizes(method, files)
             body, content_type = self._multipart(values, files)
         else:
             body = urllib.parse.urlencode(values).encode()
@@ -829,11 +845,21 @@ class TelegramClient:
             try:
                 self._wait_for_rate_limit()
                 with urllib.request.urlopen(request, **kwargs) as response:
-                    payload = json.loads(response.read())
+                    raw_response = response.read(_TELEGRAM_RESPONSE_MAX_BYTES + 1)
+                    if len(raw_response) > _TELEGRAM_RESPONSE_MAX_BYTES:
+                        raise TelegramAPIError(
+                            "Telegram response exceeds the 8 MiB response limit"
+                        )
+                    payload = json.loads(raw_response)
             except urllib.error.HTTPError as exc:
                 # Telegram may encode retry_after in the JSON body of an HTTP 429.
                 try:
-                    error_payload = json.loads(exc.read())
+                    error_body = exc.read(_TELEGRAM_RESPONSE_MAX_BYTES + 1)
+                    error_payload = (
+                        json.loads(error_body)
+                        if len(error_body) <= _TELEGRAM_RESPONSE_MAX_BYTES
+                        else {}
+                    )
                 except (ValueError, OSError):
                     error_payload = {}
                 retry_after = (error_payload.get("parameters") or {}).get("retry_after")

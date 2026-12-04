@@ -87,6 +87,21 @@ class WebhookServer:
         self._tls_reload_stop = Event()
         self._tls_reload_thread = None
 
+    def _is_ready(self) -> bool:
+        """Require every worker and the active update transport to be alive."""
+        bot = self.bot
+        if bot._stop.is_set() or not bot._tasks:
+            return False
+        if any(task.done() for task in bot._tasks):
+            return False
+        mode = getattr(bot, "_runtime_mode", "webhook")
+        if mode == "polling":
+            task = bot._poll_task
+            return task is not None and not task.done()
+        if mode == "webhook":
+            return self.thread is not None and self.thread.is_alive()
+        return False
+
     async def start(self):
         bot, path, secret = self.bot, self.path, self.secret
         metrics_path = bot.metrics_path
@@ -96,9 +111,7 @@ class WebhookServer:
                 if self.path == "/healthz":
                     self._send(200, b"ok\n")
                 elif self.path == "/readyz":
-                    ready = not bot._stop.is_set() and any(
-                        not task.done() for task in bot._tasks
-                    )
+                    ready = self._is_ready()
                     self._send(200 if ready else 503, b"ready\n")
                 elif self.path == metrics_path:
                     self._send(
