@@ -299,7 +299,7 @@ def _validate_file_reference(value: str, name: str) -> None:
 
 
 def _normalize_schema(raw: Any) -> dict[str, Any]:
-    """Validate current ll-tg/api format and normalize fields for runtime consumers."""
+    """Validate the current Telegram schema format and normalize fields for runtime consumers."""
     if not isinstance(raw, dict):
         raise ValueError("remote schema root must be an object")
     methods, types = raw.get("methods"), raw.get("types")
@@ -358,7 +358,7 @@ def _normalize_schema(raw: Any) -> dict[str, Any]:
 def fetch_schema(
     url: str = SCHEMA_URL, timeout: float = 15.0, *, refresh: bool = False
 ) -> dict[str, Any]:
-    """Fetch and validate ll-tg/api schema; cache only in memory for one hour.
+    """Fetch and validate the Telegram API schema; cache only in memory for one hour.
 
     Explicit URLs bypass the shared cache, which also makes local HTTP fixtures useful
     in tests. Network/schema failures are surfaced and never replaced by stale data.
@@ -382,7 +382,7 @@ def fetch_schema(
         ):
             return _SCHEMA_CACHE
         req = urllib.request.Request(
-            url, headers={"User-Agent": "ll-py/0.3 (+https://github.com/ll-tg/api)"}
+            url, headers={"User-Agent": "ll-py/0.3"}
         )
         last_error: Exception | None = None
         for attempt in range(3):
