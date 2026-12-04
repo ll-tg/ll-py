@@ -6,6 +6,7 @@ from .storage import Store
 from .security import ACL, AuditLog
 from .coordination import FileLeaseBackend, LeaseBackend, LeaseCoordinator
 from .queue import FileSharedQueueBackend, SharedQueueBackend, SharedQueueCoordinator
+from .scheduler import IntervalScheduler
 
 __all__ = [
     "ACL",
@@ -13,6 +14,7 @@ __all__ = [
     "Bot",
     "FileLeaseBackend",
     "FileSharedQueueBackend",
+    "IntervalScheduler",
     "LeaseBackend",
     "LeaseCoordinator",
     "SharedQueueBackend",

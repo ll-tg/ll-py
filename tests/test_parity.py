@@ -20,6 +20,7 @@ from ll_py.bot import Bot
 from ll_py.schema_validation import normalize_aliases
 from ll_py.shortest import ShortestSyntaxError, parse, register
 from ll_py.security import ACL, AuditLog, BucketRateLimiter
+from ll_py.scheduler import IntervalScheduler
 from ll_py.coordination import LeaseCoordinator
 from ll_py.queue import (
     BoundedQueue,
@@ -1038,6 +1039,36 @@ class PythonParityTests(unittest.TestCase):
         self.assertEqual(lease.release_calls, 1)
         self.assertEqual(bot._tasks, [])
         self.assertIsNone(bot._poll_task)
+
+    def test_interval_scheduler_starts_once_and_awaits_callback_cleanup(self):
+        async def run():
+            scheduler = IntervalScheduler()
+            scheduler.add(0, lambda: self.fail("invalid task ran"))
+            began = asyncio.Event()
+            release = asyncio.Event()
+            calls = []
+
+            async def callback():
+                calls.append(True)
+                began.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+                    raise
+
+            scheduler.add(0.005, callback)
+            scheduler.start()
+            scheduler.start()
+            await asyncio.wait_for(began.wait(), timeout=1)
+            stopping = asyncio.create_task(scheduler.stop())
+            await asyncio.sleep(0.01)
+            self.assertFalse(stopping.done())
+            release.set()
+            await asyncio.wait_for(stopping, timeout=1)
+            self.assertEqual(len(calls), 1)
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":
