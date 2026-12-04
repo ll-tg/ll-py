@@ -794,7 +794,9 @@ def _validate_api_values(
                         )
                     )
         return
-    if shortcut in {"photo", "document", "video", "audio"}:
+    if shortcut in {
+        "photo", "document", "video", "audio", "animation", "voice"
+    }:
         if len(values) not in (1, 2):
             raise ShortestSyntaxError(
                 Diagnostic(line, f"/{shortcut} requires media or caption, media")
@@ -1652,6 +1654,11 @@ def register(
     allow_blocks: set[str] | None = None,
 ) -> None:
     """Attach a validated program to a normal ll-py Bot instance."""
+    source_root = Path(source_dir).resolve()
+    if not source_root.is_dir():
+        raise ValueError("Shortest source_dir must be an existing directory")
+    if getattr(bot.api, "file_root", None) is None:
+        bot.api.file_root = source_root
     allowed = allow_blocks or set()
     if program.blocks:
         for block in program.blocks:

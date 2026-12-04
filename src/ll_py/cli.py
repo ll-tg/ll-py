@@ -11,17 +11,77 @@ from typing import Any
 def _runtime_options(config: dict[str, Any]) -> dict[str, Any]:
     listen = config.get("listen", "127.0.0.1:8080")
     host, port = listen.rsplit(":", 1)
-    tls_config = config.get("tls", {})
+    telegram = config.get("telegram", {})
+    security = config.get("security", {})
+    tls_config = config.get("tls", {}) or security
     tls = tls_config if tls_config.get("enabled", False) else None
     return {
-        "mode": config.get("mode")
+        "mode": telegram.get("mode")
+        or config.get("mode")
         or os.environ.get("LL_PY_MODE")
-        or os.environ.get("LAZYGRAM_MODE", "polling"),
+        or os.environ.get("LAZYGRAM_MODE", "webhook"),
         "host": host,
         "port": int(port),
-        "webhook_path": config.get("webhook_path", "/telegram/webhook"),
+        "webhook_path": telegram.get(
+            "webhook_path", config.get("webhook_path", "/telegram/webhook")
+        ),
         "tls": tls,
     }
+
+
+def _bot_from_config(
+    config: dict[str, Any],
+    *,
+    file_root: str | None = None,
+    schema: dict[str, Any] | None = None,
+):
+    """Construct a bot using the shared TOML-to-runtime configuration mapping."""
+    from .bot import Bot
+
+    telegram = config.get("telegram", {})
+    security = config.get("security", {})
+    runtime = config.get("runtime", {})
+    token = telegram.get("token") or os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise ValueError("set telegram.token or TELEGRAM_BOT_TOKEN")
+    return Bot.from_token(
+        token,
+        api_base=telegram.get("api_base", "https://api.telegram.org"),
+        api_timeout=telegram.get("api_timeout", 30.0),
+        rate_limit_per_second=telegram.get("rate_limit_per_second", 30.0),
+        api_retry_attempts=telegram.get("api_retry_attempts", 2),
+        api_retry_base=telegram.get("api_retry_base", 0.5),
+        file_root=telegram.get("file_root") or file_root,
+        schema=schema,
+        polling_timeout=telegram.get(
+            "polling_timeout_seconds", telegram.get("polling_timeout", 25)
+        ),
+        polling_limit=telegram.get("polling_limit", 100),
+        polling_offset_path=telegram.get("polling_offset_path"),
+        workers=config.get("workers", 9),
+        queue_capacity=config.get("queue_capacity", 1024),
+        spool_path=config.get("queue_spool_path", config.get("spool_path")),
+        dead_letter_path=runtime.get(
+            "dead_letter_path", config.get("dead_letter_path")
+        ),
+        dead_letter_max_bytes=runtime.get(
+            "dead_letter_max_bytes", config.get("dead_letter_max_bytes", 0)
+        ),
+        metrics_path=runtime.get("metrics_path", config.get("metrics_path", "/metrics")),
+        retry_base_seconds=runtime.get(
+            "retry_base_seconds", config.get("retry_base_seconds", 2.0)
+        ),
+        max_retries=runtime.get("max_retries", config.get("max_retries", 5)),
+        webhook_secret=(
+            security.get("webhook_secret")
+            or config.get("webhook_secret")
+            or os.environ.get("TELEGRAM_WEBHOOK_SECRET")
+        ),
+        shutdown_timeout=config.get("shutdown_timeout", 10.0),
+        lease=_lease_from_config(config),
+        shared_queue=_shared_queue_from_config(config),
+        dedup_window_seconds=float(config.get("dedup_window_seconds", 600.0)),
+    )
 
 
 def _execute_entrypoint(
@@ -121,7 +181,6 @@ def _execute_shortest(
     argv: list[str],
     cli_grants: set[str],
 ) -> int:
-    from .bot import Bot
     from .shortest import BUILTIN_SCHEMA, parse, register
 
     program = parse(source)
@@ -135,34 +194,10 @@ def _execute_shortest(
     if isinstance(configured, str):
         configured = [configured]
     grants = set(cli_grants) | {item for item in configured if isinstance(item, str)}
-    telegram = config.get("telegram", {})
-    token = telegram.get("token") or os.environ.get("TELEGRAM_BOT_TOKEN")
-    if not token:
-        raise ValueError("set telegram.token or TELEGRAM_BOT_TOKEN")
-    file_root = telegram.get("file_root") or str(entrypoint.resolve().parent)
-    bot = Bot.from_token(
-        token,
-        api_base=telegram.get("api_base", "https://api.telegram.org"),
-        api_timeout=telegram.get("api_timeout", 30.0),
-        rate_limit_per_second=telegram.get("rate_limit_per_second", 30.0),
-        api_retry_attempts=telegram.get("api_retry_attempts", 2),
-        api_retry_base=telegram.get("api_retry_base", 0.5),
-        file_root=file_root,
+    bot = _bot_from_config(
+        config,
+        file_root=str(entrypoint.resolve().parent),
         schema=BUILTIN_SCHEMA,
-        polling_timeout=telegram.get("polling_timeout", 25),
-        polling_offset_path=telegram.get("polling_offset_path"),
-        workers=config.get("workers", 9),
-        queue_capacity=config.get("queue_capacity", 1024),
-        spool_path=config.get("spool_path"),
-        dead_letter_path=config.get("dead_letter_path"),
-        dead_letter_max_bytes=config.get("dead_letter_max_bytes", 0),
-        metrics_path=config.get("metrics_path", "/metrics"),
-        retry_base_seconds=config.get("retry_base_seconds", 2.0),
-        max_retries=config.get("max_retries", 5),
-        webhook_secret=config.get("webhook_secret"),
-        shutdown_timeout=config.get("shutdown_timeout", 10.0),
-        lease=_lease_from_config(config),
-        dedup_window_seconds=float(config.get("dedup_window_seconds", 600.0)),
     )
     register(bot, program, source_dir=entrypoint.resolve().parent, allow_blocks=grants)
     bot.run(**_runtime_options(config))
@@ -178,45 +213,17 @@ def _load_config(config_path: str | None) -> dict[str, Any]:
 
 def _run_default(config_path: str | None) -> int:
     cfg = _load_config(config_path)
-    token = cfg.get("telegram", {}).get("token") or os.environ.get("TELEGRAM_BOT_TOKEN")
-    if not token:
-        raise ValueError("set telegram.token or TELEGRAM_BOT_TOKEN")
-    telegram = cfg.get("telegram", {})
     tls = cfg.get("tls") if cfg.get("tls", {}).get("enabled", False) else None
-    from .bot import Bot
-
-    bot = Bot.from_token(
-        token,
-        api_base=telegram.get("api_base", "https://api.telegram.org"),
-        api_timeout=telegram.get("api_timeout", 30.0),
-        rate_limit_per_second=telegram.get("rate_limit_per_second", 30.0),
-        api_retry_attempts=telegram.get("api_retry_attempts", 2),
-        api_retry_base=telegram.get("api_retry_base", 0.5),
-        file_root=telegram.get("file_root"),
-        polling_timeout=telegram.get("polling_timeout", 25),
-        polling_offset_path=telegram.get("polling_offset_path"),
-        workers=cfg.get("workers", 9),
-        queue_capacity=cfg.get("queue_capacity", 1024),
-        spool_path=cfg.get("spool_path"),
-        dead_letter_path=cfg.get("dead_letter_path"),
-        dead_letter_max_bytes=cfg.get("dead_letter_max_bytes", 0),
-        metrics_path=cfg.get("metrics_path", "/metrics"),
-        retry_base_seconds=cfg.get("retry_base_seconds", 2.0),
-        max_retries=cfg.get("max_retries", 5),
-        webhook_secret=cfg.get("webhook_secret"),
-        shutdown_timeout=cfg.get("shutdown_timeout", 10.0),
-        lease=_lease_from_config(cfg),
-        dedup_window_seconds=float(cfg.get("dedup_window_seconds", 600.0)),
-    )
+    bot = _bot_from_config(cfg)
     from .examples import install_default_routes
 
     install_default_routes(bot)
     listen = cfg.get("listen", "127.0.0.1:8080")
     bot.run(
-        mode=cfg.get("mode", "polling"),
+        mode=_runtime_options(cfg)["mode"],
         host=listen.rsplit(":", 1)[0],
         port=int(listen.rsplit(":", 1)[1]),
-        webhook_path=cfg.get("webhook_path", "/telegram/webhook"),
+        webhook_path=_runtime_options(cfg)["webhook_path"],
         tls=tls,
     )
     return 0
@@ -228,6 +235,26 @@ def _lease_from_config(config: dict[str, Any]):
         return None
     from .coordination import LeaseCoordinator
     return LeaseCoordinator(cluster["lease_path"], cluster.get("node_id"), float(cluster.get("lease_ttl_seconds", 15.0)))
+
+
+def _shared_queue_from_config(config: dict[str, Any]):
+    cluster = config.get("cluster", {})
+    if not isinstance(cluster, dict):
+        return None
+    members = cluster.get("members", [])
+    queue_dir = cluster.get("queue_dir")
+    if not queue_dir or not isinstance(members, (list, tuple)) or len(members) <= 1:
+        return None
+    node_id = cluster.get("node_id")
+    if not node_id:
+        raise ValueError("cluster.node_id is required when shared queue members are configured")
+    from .queue import FileSharedQueueBackend, SharedQueueCoordinator
+
+    return SharedQueueCoordinator(
+        node_id,
+        members,
+        FileSharedQueueBackend(queue_dir),
+    )
 
 
 def _config_from_args(config_path: str | None, forwarded: list[str]) -> str | None:

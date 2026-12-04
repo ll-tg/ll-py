@@ -247,6 +247,53 @@ class PythonParityTests(unittest.TestCase):
             thread.join(2)
             server.server_close()
 
+    def test_api_json_and_in_memory_multipart_checked_calls(self):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                received.append((self.headers.get("Content-Type", ""), body))
+                payload = json.dumps({"ok": True, "result": {"sent": True}}).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = TelegramClient(
+                "secret-token", api_base=f"http://127.0.0.1:{server.server_port}",
+                schema=SCHEMA, rate_limit_per_second=0,
+            )
+            result = client.call_json_checked(
+                "sendMessage", {"chat_id": 4, "text": "json body"}
+            )
+            self.assertEqual(result, {"sent": True})
+            self.assertIn("application/json", received[0][0])
+            self.assertEqual(json.loads(received[0][1]), {"chat_id": 4, "text": "json body"})
+
+            result = client.call_multipart_checked(
+                "sendPhoto",
+                {"chat_id": 4, "photo": "attach://photo"},
+                {"photo": ("photo.jpg", b"in-memory image")},
+            )
+            self.assertEqual(result, {"sent": True})
+            self.assertIn("multipart/form-data", received[1][0])
+            self.assertIn(b'name="chat_id"', received[1][1])
+            self.assertIn(b'name="photo"; filename="photo.jpg"', received[1][1])
+            self.assertIn(b"in-memory image", received[1][1])
+            with self.assertRaisesRegex(ValueError, "must be an object"):
+                client.call_json("sendMessage", ["not", "an", "object"])
+        finally:
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+
     def test_optional_python_dependency_uses_standard_import_and_async_thread(self):
         from examples.requests_support import fetch_status
 
@@ -768,6 +815,57 @@ class PythonParityTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_configured_polling_limit_is_passed_to_get_updates(self):
+        async def run():
+            holder = {}
+            received = []
+            loop = asyncio.get_running_loop()
+
+            class API:
+                def deleteWebhook(self, **_kwargs):
+                    return True
+
+                def getUpdates(self, **kwargs):
+                    received.append(kwargs)
+                    loop.call_soon_threadsafe(holder["bot"].stop)
+                    return []
+
+            bot = Bot(API(), polling_limit=17)
+            holder["bot"] = bot
+            await asyncio.wait_for(bot._poll(), timeout=2)
+            self.assertEqual(received[0]["limit"], 17)
+
+        asyncio.run(run())
+
+    def test_spool_writability_failure_aborts_startup_and_releases_lease(self):
+        class Lease:
+            def __init__(self):
+                self.released = 0
+
+            def acquire(self):
+                return True
+
+            def release(self):
+                self.released += 1
+
+        class API:
+            def deleteWebhook(self, **_kwargs):
+                raise AssertionError("transport must not start after spool validation fails")
+
+        lease = Lease()
+        bot = Bot(API(), lease=lease)
+
+        async def run():
+            with patch.object(bot.spool, "validate_writable", side_effect=OSError("read-only")):
+                with self.assertRaisesRegex(OSError, "read-only"):
+                    await bot.start(mode="polling")
+
+        asyncio.run(run())
+        self.assertEqual(lease.released, 1)
+        self.assertFalse(bot._tasks)
+        self.assertIsNone(bot._poll_task)
+        self.assertIsNone(bot._runtime_mode)
+
     def test_polling_shutdown_interrupts_webhook_clear_backoff(self):
         async def run():
             clear_called = threading.Event()
@@ -791,6 +889,99 @@ class PythonParityTests(unittest.TestCase):
             self.assertEqual(calls, ["deleteWebhook"])
 
         asyncio.run(run())
+
+    def test_polling_offset_corruption_fails_closed(self):
+        class Store:
+            def get(self, _key):
+                return "not-an-offset"
+
+            def set(self, *_args):
+                raise AssertionError("invalid offset must not be overwritten")
+
+        class API:
+            def deleteWebhook(self, **_kwargs):
+                raise AssertionError("invalid offset must fail before network calls")
+
+            def getUpdates(self, **_kwargs):
+                raise AssertionError("invalid offset must fail before polling")
+
+        bot = Bot(API(), storage=Store())
+        with self.assertRaisesRegex(ValueError, "stored Telegram polling offset is invalid"):
+            asyncio.run(bot.start(mode="polling"))
+        self.assertFalse(bot._tasks)
+        self.assertIsNone(bot._poll_task)
+
+    def test_polling_errors_back_off_and_readiness_waits_for_success(self):
+        async def run():
+            holder = {}
+
+            class API:
+                def __init__(self):
+                    self.polls = 0
+
+                def deleteWebhook(self, **_kwargs):
+                    return True
+
+                def getUpdates(self, **_kwargs):
+                    self.polls += 1
+                    if self.polls == 1:
+                        raise RuntimeError("temporary failure")
+                    if self.polls == 3:
+                        holder["bot"].stop()
+                    return []
+
+            api = API()
+            bot = Bot(api, retry_base_seconds=0.001)
+            holder["bot"] = bot
+            await bot._poll()
+            self.assertEqual(api.polls, 3)
+            self.assertEqual(bot.metrics._values["polling_errors_total"], 1)
+            self.assertEqual(bot.metrics._values["polling_success_total"], 1)
+            self.assertTrue(bot._poll_ready)
+
+        asyncio.run(run())
+
+    def test_polling_offset_advances_only_with_durable_admission(self):
+        class Store:
+            def __init__(self):
+                self.writes = []
+
+            def get(self, _key):
+                return None
+
+            def set(self, key, value):
+                self.writes.append((key, value))
+
+        update = {"update_id": 3, "message": {"chat": {"id": 7}, "text": "hello"}}
+
+        async def exercise(spool_path):
+            holder = {}
+            store = Store()
+
+            class API:
+                def __init__(self):
+                    self.polls = 0
+
+                def deleteWebhook(self, **_kwargs):
+                    return True
+
+                def getUpdates(self, **_kwargs):
+                    self.polls += 1
+                    if self.polls == 1:
+                        return [update]
+                    holder["bot"].stop()
+                    return []
+
+            bot = Bot(API(), storage=store, spool_path=spool_path, retry_base_seconds=0.001)
+            holder["bot"] = bot
+            await bot._poll()
+            return store.writes
+
+        without_spool = asyncio.run(exercise(None))
+        self.assertEqual(without_spool, [])
+        with tempfile.TemporaryDirectory() as directory:
+            durable = asyncio.run(exercise(str(Path(directory) / "spool")))
+            self.assertEqual(durable, [("telegram_polling_offset", 4)])
 
     def test_shared_queue_routes_retries_and_recovers_unacknowledged_work(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -857,6 +1048,53 @@ class PythonParityTests(unittest.TestCase):
             self.assertEqual(dlq.replay_into(queue), 1)
             self.assertEqual(queue.get(0.01), item)
             self.assertEqual(dlq.records(), [])
+
+    def test_action_checkpoints_skip_completed_actions_on_handler_retry(self):
+        class ActionAPI:
+            def __init__(self):
+                self.calls = []
+                self.photo_attempts = 0
+
+            def canonical_method(self, method):
+                return method
+
+            def invoke(self, method, *_args, **_kwargs):
+                self.calls.append(method)
+                if method == "sendPhoto":
+                    self.photo_attempts += 1
+                    if self.photo_attempts == 1:
+                        raise RuntimeError("temporary second action failure")
+                return {"message_id": 17, "chat": {"id": 4}}
+
+        async def run(directory):
+            api = ActionAPI()
+            bot = Bot(
+                api,
+                spool_path=str(Path(directory) / "updates.spool"),
+                retry_base_seconds=0.001,
+            )
+
+            @bot.text("go")
+            async def sequence(ctx):
+                await ctx.actions(("sendMessage", 4, "first"), ("sendPhoto", 4, "photo"))
+
+            await bot.start(mode="webhook", host="127.0.0.1", port=0)
+            self.assertTrue(bot.admit({
+                "update_id": 77,
+                "message": {"chat": {"id": 4}, "text": "go"},
+            }))
+            deadline = asyncio.get_running_loop().time() + 3
+            while bot.metrics._values.get("updates_processed_total", 0) < 1:
+                if asyncio.get_running_loop().time() >= deadline:
+                    self.fail("handler did not finish after retry")
+                await asyncio.sleep(0.01)
+            await bot.shutdown()
+            return api.calls, bot.spool.replay()
+
+        with tempfile.TemporaryDirectory() as directory:
+            calls, pending = asyncio.run(run(directory))
+        self.assertEqual(calls, ["sendMessage", "sendPhoto", "sendPhoto"])
+        self.assertEqual(pending, [])
 
     def test_tls_certificates_reload_without_dropping_active_requests(self):
         from ll_py.server import WebhookServer
@@ -1032,6 +1270,9 @@ class PythonParityTests(unittest.TestCase):
             bot._runtime_mode = "polling"
             self.assertFalse(server._is_ready())
             bot._poll_task = Task()
+            bot._poll_ready = False
+            self.assertFalse(server._is_ready())
+            bot._poll_ready = True
             self.assertTrue(server._is_ready())
             stop.set()
             self.assertFalse(server._is_ready())
@@ -1206,6 +1447,28 @@ class PythonParityTests(unittest.TestCase):
         self.assertEqual(len(handler_calls), 2)
         self.assertTrue(item["_policy_prepared"])
 
+    def test_zero_max_retries_dead_letters_first_handler_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bot = Bot(
+                FakeAPI(),
+                max_retries=0,
+                dead_letter_path=str(Path(directory) / "dead"),
+                retry_base_seconds=0.001,
+            )
+
+            async def fail_once(_update):
+                bot.stop()
+                raise RuntimeError("do not retry")
+
+            bot.handle = fail_once
+            update = {"update_id": 16, "message": {"chat": {"id": 4}, "text": "x"}}
+            bot.queue.put({"update_id": 16, "update": update, "retries": 0})
+            asyncio.run(bot._worker())
+            records = bot.dlq.records()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["retries"], 1)
+            self.assertEqual(bot.metrics._values["updates_dead_lettered_total"], 1)
+
     def test_bucket_limiter_uses_monotonic_refill_and_isolates_buckets(self):
         limiter = BucketRateLimiter(capacity=2, refill_per_second=1)
         with patch(
@@ -1316,6 +1579,472 @@ class PythonParityTests(unittest.TestCase):
             self.assertTrue(finished.is_set())
 
         asyncio.run(run())
+
+    def test_webhook_without_secret_fails_closed(self):
+        from http.client import HTTPConnection
+
+        async def run():
+            bot = Bot(FakeAPI())
+            await bot.start(mode="webhook", host="127.0.0.1", port=0)
+            port = bot._server.httpd.server_address[1]
+            connection = HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                payload = json.dumps({
+                    "update_id": 91,
+                    "message": {"chat": {"id": 4}, "text": "hello"},
+                })
+                connection.request("POST", "/telegram/webhook", payload)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 500)
+                response.read()
+                self.assertEqual(len(bot.queue), 0)
+                connection.request("GET", "/metrics")
+                metrics_response = connection.getresponse()
+                self.assertEqual(metrics_response.status, 200)
+                metrics = metrics_response.read().decode()
+                self.assertIn("ll_py_webhook_requests_total 1", metrics)
+                self.assertIn("ll_py_webhook_rejected_total 1", metrics)
+                self.assertIn("ll_py_queue_capacity 1024", metrics)
+                self.assertIn("# TYPE ll_py_queue_durable gauge", metrics)
+                self.assertIn("ll_py_queue_durable 0", metrics)
+            finally:
+                connection.close()
+                await bot.shutdown()
+
+        asyncio.run(run())
+
+    def test_webhook_rejects_aggregate_headers_over_16_kib(self):
+        async def run():
+            bot = Bot(FakeAPI(), webhook_secret="configured-secret")
+            await bot.start(mode="webhook", host="127.0.0.1", port=0)
+            port = bot._server.httpd.server_address[1]
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+                    request = (
+                        b"POST /telegram/webhook HTTP/1.1\r\n"
+                        b"Host: localhost\r\n"
+                        b"Connection: close\r\n"
+                        b"X-Oversized: " + b"a" * (16 * 1024) + b"\r\n\r\n"
+                    )
+                    client.sendall(request)
+                    response = client.recv(4096)
+                self.assertIn(b"431", response)
+                self.assertEqual(len(bot.queue), 0)
+            finally:
+                await bot.shutdown()
+
+        asyncio.run(run())
+
+    def test_webhook_chunked_strict_json_query_routing_and_metrics(self):
+        from http.client import HTTPConnection
+
+        async def run():
+            with tempfile.TemporaryDirectory() as directory:
+                spool = str(Path(directory) / "updates.spool")
+                bot = Bot(FakeAPI(), webhook_secret="configured-secret", spool_path=spool)
+                await bot.start(mode="webhook", host="127.0.0.1", port=0)
+                port = bot._server.httpd.server_address[1]
+                update = {"update_id": 501, "message": {"chat": {"id": 4}, "text": "hello"}}
+                body = json.dumps(update, separators=(",", ":")).encode()
+                wire = (
+                    b"POST /telegram/webhook?probe=1 HTTP/1.1\r\n"
+                    b"Host: localhost\r\n"
+                    b"Connection: close\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"X-Telegram-Bot-Api-Secret-Token: configured-secret\r\n\r\n"
+                    + f"{len(body):X}\r\n".encode()
+                    + body
+                    + b"\r\n0\r\n\r\n"
+                )
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+                        client.sendall(wire)
+                        response = client.recv(4096)
+                    self.assertIn(b"202", response)
+
+                    def post_json(value):
+                        connection = HTTPConnection("127.0.0.1", port, timeout=2)
+                        encoded = json.dumps(value, separators=(",", ":"))
+                        connection.request(
+                            "POST",
+                            "/telegram/webhook",
+                            encoded,
+                            {"X-Telegram-Bot-Api-Secret-Token": "configured-secret"},
+                        )
+                        reply = connection.getresponse()
+                        status = reply.status
+                        reply.read()
+                        connection.close()
+                        return status
+
+                    self.assertEqual(post_json({"update_id": 502, "value": float("nan")}), 400)
+                    self.assertEqual(post_json({"update_id": 9_223_372_036_854_775_808}), 400)
+                    self.assertEqual(post_json(update), 202)  # duplicate delivery remains acknowledged
+
+                    connection = HTTPConnection("127.0.0.1", port, timeout=2)
+                    connection.request("PUT", "/telegram/webhook")
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 405)
+                    reply.read()
+                    connection.close()
+
+                    connection = HTTPConnection("127.0.0.1", port, timeout=2)
+                    connection.request("GET", "/metrics?probe=1")
+                    reply = connection.getresponse()
+                    self.assertEqual(reply.status, 200)
+                    metrics = reply.read().decode()
+                    connection.close()
+                    self.assertIn("ll_py_queue_durable 1", metrics)
+                    self.assertIn("ll_py_webhook_accepted_total 2", metrics)
+                    self.assertIn("ll_py_webhook_rejected_total 3", metrics)
+                    families = {
+                        line.split()[2]
+                        for line in metrics.splitlines()
+                        if line.startswith("# TYPE ")
+                    }
+                    expected_families = {
+                        "ll_py_" + name
+                        for name in (
+                            "queue_enqueued_total", "queue_rejected_total",
+                            "queue_processed_total", "queue_failed_total",
+                            "queue_retried_total", "dead_letters_total",
+                            "webhook_accepted_total", "webhook_rejected_total",
+                            "webhook_requests_total", "polling_requests_total",
+                            "polling_success_total", "polling_errors_total",
+                            "telegram_requests_total", "telegram_errors_total",
+                            "policy_errors_total", "policy_rejected_total",
+                            "dedup_evictions_total", "dead_letter_write_errors_total",
+                            "lease_lost_total", "shared_queue_errors_total",
+                            "spool_ack_errors_total", "updates_admitted_total",
+                            "updates_dead_lettered_total", "updates_duplicate_total",
+                            "updates_processed_total", "updates_rejected_total",
+                            "updates_retried_total", "queue_depth", "queue_capacity",
+                            "queue_inflight", "queue_durable", "spool_bytes",
+                            "uptime_seconds", "polling_ready",
+                        )
+                    }
+                    self.assertTrue(expected_families.issubset(families))
+                finally:
+                    await bot.shutdown()
+
+        asyncio.run(run())
+
+    def test_failed_spool_admission_rolls_back_dedup_reservation_atomically(self):
+        bot = Bot(FakeAPI())
+        update = {"update_id": 92, "message": {"chat": {"id": 4}, "text": "hello"}}
+        append_entered, release_append = threading.Event(), threading.Event()
+
+        def fail_append(_item):
+            append_entered.set()
+            self.assertTrue(release_append.wait(2))
+            raise OSError("disk full")
+
+        bot.spool.append = fail_append
+        results = []
+        first = threading.Thread(target=lambda: results.append(bot.admit(update)))
+        second = threading.Thread(target=lambda: results.append(bot.admit(update)))
+        first.start()
+        self.assertTrue(append_entered.wait(1))
+        second.start()
+        time.sleep(0.02)
+        release_append.set()
+        first.join(2)
+        second.join(2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(results, [False, False])
+        self.assertEqual(len(bot.queue), 0)
+        self.assertNotIn(92, bot._seen_updates)
+
+    def test_update_envelope_accepts_future_events_but_requires_positive_id(self):
+        self.assertFalse(Bot.valid_update({"update_id": 0, "message": {"text": "x"}}))
+        self.assertFalse(Bot.valid_update({"update_id": -1, "future_event": {}}))
+        self.assertTrue(Bot.valid_update({"update_id": 1, "future_event": {"payload": "x"}}))
+
+    def test_queue_capacity_counts_inflight_items(self):
+        queue = BoundedQueue(1)
+        first = {"update_id": 1}
+        self.assertTrue(queue.put(first))
+        self.assertEqual(queue.get(0.01, track_inflight=True), first)
+        self.assertEqual(queue.inflight, 1)
+        self.assertFalse(queue.put({"update_id": 2}))
+        queue.put_back(first, from_inflight=True)
+        self.assertEqual(queue.inflight, 0)
+        self.assertEqual(len(queue), 1)
+
+    def test_routes_are_message_scoped_and_follow_registration_order(self):
+        bot = Bot(FakeAPI())
+        async def general(_ctx):
+            pass
+        async def specific(_ctx):
+            pass
+
+        bot.on("message")(general)
+        bot.route("/go")(specific)
+        chosen, _ctx = bot._handler({"update_id": 93, "message": {"chat": {"id": 1}, "text": "/go"}})
+        self.assertIs(chosen, general)
+
+        reverse = Bot(FakeAPI())
+        reverse.route("/go")(specific)
+        reverse.on("message")(general)
+        chosen, _ctx = reverse._handler({"update_id": 94, "message": {"chat": {"id": 1}, "text": "/go"}})
+        self.assertIs(chosen, specific)
+
+        isolated = Bot(FakeAPI())
+        isolated.route("/start")(specific)
+        isolated.text()(general)
+        chosen, _ctx = isolated._handler({
+            "update_id": 95,
+            "callback_query": {"id": "cq", "data": "/start"},
+        })
+        self.assertIsNone(chosen)
+        isolated.callback_query("/start")(general)
+        chosen, _ctx = isolated._handler({
+            "update_id": 96,
+            "callback_query": {"id": "cq", "data": "/start"},
+        })
+        self.assertIs(chosen, general)
+
+    def test_pathlike_uploads_pass_schema_validation_for_top_level_and_nested_files(self):
+        from unittest.mock import MagicMock
+
+        with tempfile.TemporaryDirectory() as directory:
+            photo = Path(directory) / "photo.jpg"
+            photo.write_bytes(b"image-bytes")
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = b'{"ok":true,"result":true}'
+            with patch("ll_py.api.urllib.request.urlopen", return_value=response) as urlopen:
+                client = TelegramClient("test-token", schema=SCHEMA, file_root=directory)
+                client.call("sendPhoto", chat_id=4, photo=Path("photo.jpg"))
+                body = urlopen.call_args.args[0].data
+                self.assertIn(b'filename="photo.jpg"', body)
+                self.assertIn(b"image-bytes", body)
+
+            media_schema = {
+                "methods": {
+                    "sendMediaGroup": {"name": "sendMediaGroup", "parameters": [
+                        {"name": "chat_id", "required": True, "types": ["Integer"]},
+                        {"name": "media", "required": True, "types": ["Array of InputMedia"]},
+                    ]}
+                },
+                "objects": {"InputMedia": {"fields": [
+                    {"name": "type", "required": True, "types": ["String"]},
+                    {"name": "media", "required": True, "types": ["InputFile"]},
+                ]}},
+            }
+            with patch("ll_py.api.urllib.request.urlopen", return_value=response) as urlopen:
+                client = TelegramClient("test-token", schema=media_schema, file_root=directory)
+                client.call("sendMediaGroup", chat_id=4, media=[
+                    {"type": "photo", "media": Path("photo.jpg")},
+                    {"type": "photo", "media": Path("photo.jpg")},
+                ])
+                body = urlopen.call_args.args[0].data
+                self.assertIn(b"attach://file0", body)
+                self.assertIn(b"image-bytes", body)
+
+    def test_standalone_launchers_apply_the_same_runtime_config(self):
+        from launcher import bot as bot_launcher
+        from launcher import main as main_launcher
+
+        config = {
+            "telegram": {
+                "token": "test-token",
+                "rate_limit_per_second": 7,
+                "api_retry_attempts": 4,
+                "api_retry_base": 0.3,
+            },
+            "workers": 2,
+            "queue_capacity": 17,
+            "spool_path": "spool.bin",
+            "dead_letter_path": "dead.bin",
+            "dead_letter_max_bytes": 1234,
+            "max_retries": 8,
+            "metrics_path": "/ops/metrics",
+            "retry_base_seconds": 0.25,
+            "shutdown_timeout": 3,
+            "dedup_window_seconds": 42,
+        }
+        with patch.object(Bot, "from_token", side_effect=lambda *_a, **_k: Bot(FakeAPI())) as factory:
+            main_launcher.build_bot(config)
+            bot_launcher.build_bot(config)
+        self.assertEqual(factory.call_count, 2)
+        for call in factory.call_args_list:
+            kwargs = call.kwargs
+            self.assertEqual(kwargs["rate_limit_per_second"], 7)
+            self.assertEqual(kwargs["api_retry_attempts"], 4)
+            self.assertEqual(kwargs["api_retry_base"], 0.3)
+            self.assertEqual(kwargs["dead_letter_max_bytes"], 1234)
+            self.assertEqual(kwargs["metrics_path"], "/ops/metrics")
+            self.assertEqual(kwargs["retry_base_seconds"], 0.25)
+            self.assertEqual(kwargs["shutdown_timeout"], 3)
+            self.assertEqual(kwargs["dedup_window_seconds"], 42)
+
+    def test_shared_queue_toml_configuration_builds_coordinator(self):
+        from ll_py.cli import _bot_from_config
+
+        with tempfile.TemporaryDirectory() as directory:
+            bot = _bot_from_config(
+                {
+                    "telegram": {"token": "test-token"},
+                    "cluster": {
+                        "node_id": "node-a",
+                        "members": ["node-a", "node-b"],
+                        "queue_dir": directory,
+                    },
+                },
+                schema=SCHEMA,
+            )
+        self.assertIsInstance(bot.shared_queue, SharedQueueCoordinator)
+        self.assertEqual(bot.shared_queue.node_id, "node-a")
+        self.assertEqual(bot.shared_queue.members, ("node-a", "node-b"))
+        with self.assertRaisesRegex(ValueError, "node_id is required"):
+            _bot_from_config(
+                {
+                    "telegram": {"token": "test-token"},
+                    "cluster": {"members": ["node-a", "node-b"], "queue_dir": "/tmp"},
+                },
+                schema=SCHEMA,
+            )
+
+    def test_shortest_animation_voice_shortcuts_use_context_and_source_root(self):
+        schema = {
+            "methods": {
+                name: {
+                    "name": name,
+                    "parameters": [
+                        {"name": "chat_id", "required": True, "types": ["Integer"]},
+                        {"name": media, "required": True, "types": ["String", "InputFile"]},
+                        {"name": "caption", "required": False, "types": ["String"]},
+                    ],
+                }
+                for name, media in (("sendAnimation", "animation"), ("sendVoice", "voice"))
+            }
+        }
+
+        class API(FakeAPI):
+            file_root = None
+
+            def method_for_route(self, route):
+                return {"animation": "sendAnimation", "voice": "sendVoice"}[route]
+
+            def invoke(self, method, *args, **kwargs):
+                self.calls.append((method, kwargs))
+                return {"message_id": 1, "chat": {"id": kwargs["chat_id"]}}
+
+        async def run():
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "animation.gif").write_bytes(b"gif")
+                (root / "voice.ogg").write_bytes(b"ogg")
+                api = API()
+                bot = Bot(api)
+                program = parse(
+                    '/animation "caption" animation.gif\n/voice "voice caption" voice.ogg',
+                    schema=schema,
+                )
+                register(bot, program, source_dir=root)
+                self.assertEqual(Path(api.file_root), root.resolve())
+                for text in ("/animation", "/voice"):
+                    await bot.handle({
+                        "update_id": 701 if text == "/animation" else 702,
+                        "message": {
+                            "message_id": 9,
+                            "chat": {"id": 44},
+                            "text": text,
+                        },
+                    })
+                self.assertEqual(api.calls[0], (
+                    "sendAnimation",
+                    {"caption": "caption", "chat_id": 44, "animation": "animation.gif"},
+                ))
+                self.assertEqual(api.calls[1], (
+                    "sendVoice",
+                    {"caption": "voice caption", "chat_id": 44, "voice": "voice.ogg"},
+                ))
+
+        asyncio.run(run())
+
+    def test_checked_api_calls_track_and_reset_update_mode(self):
+        class StubClient(TelegramClient):
+            def call(self, method, **_params):
+                return {"method": method}
+
+            def call_get(self, method, **_params):
+                return {"method": method}
+
+            def call_form(self, method, **_params):
+                return {"method": method}
+
+            def call_json(self, method, _payload):
+                return {"method": method}
+
+            def call_multipart(self, method, _params, _files):
+                return {"method": method}
+
+        client = StubClient("test-token", schema={"methods": {}}, rate_limit_per_second=0)
+
+        self.assertEqual(client.call_checked("getUpdates"), {"method": "getUpdates"})
+        with self.assertRaisesRegex(ValueError, "polling mode"):
+            client.call_checked("setWebhook", url="https://example.test/hook")
+        client.reset_update_mode()
+        self.assertEqual(
+            client.call_json_checked("setWebhook", {"url": "https://example.test/hook"}),
+            {"method": "setWebhook"},
+        )
+        with self.assertRaisesRegex(ValueError, "webhook mode"):
+            client.call_multipart_checked("getUpdates", {}, {})
+        client.call_form_checked("deleteWebhook")
+        self.assertEqual(client._checked_update_mode, None)
+
+    def test_call_envelope_exposes_all_success_fields(self):
+        from unittest.mock import MagicMock
+
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = (
+            b'{"ok":true,"result":{"message_id":7},"extra":"kept"}'
+        )
+        client = TelegramClient("test-token", schema=SCHEMA, rate_limit_per_second=0)
+        with patch("ll_py.api.urllib.request.urlopen", return_value=response):
+            envelope = client.call_envelope("sendMessage", chat_id=4, text="hello")
+            result = client.call("sendMessage", chat_id=4, text="hello")
+        self.assertEqual(envelope["extra"], "kept")
+        self.assertEqual(envelope["result"], {"message_id": 7})
+        self.assertEqual(result, {"message_id": 7})
+
+    def test_reference_toml_sections_and_webhook_secret_environment_fallback(self):
+        from ll_py.cli import _bot_from_config, _runtime_options
+
+        config = {
+            "listen": "0.0.0.0:9090",
+            "queue_spool_path": "runtime/queue.spool",
+            "telegram": {
+                "token": "test-token",
+                "mode": "polling",
+                "webhook_path": "/updates",
+                "polling_timeout_seconds": 13,
+                "polling_limit": 17,
+            },
+            "runtime": {
+                "max_retries": 4,
+                "retry_base_seconds": 0.25,
+                "metrics_path": "/ops/metrics",
+                "dead_letter_path": "runtime/dlq",
+            },
+        }
+        with patch.dict(os.environ, {"TELEGRAM_WEBHOOK_SECRET": "from-env"}):
+            bot = _bot_from_config(config, schema=SCHEMA)
+        self.assertEqual(bot.webhook_secret, "from-env")
+        self.assertEqual(str(bot.spool.path), "runtime/queue.spool")
+        self.assertEqual(bot.max_retries, 4)
+        self.assertEqual(bot.retry_base_seconds, 0.25)
+        self.assertEqual(bot.polling_timeout, 13)
+        self.assertEqual(bot.polling_limit, 17)
+        self.assertEqual(bot.metrics_path, "/ops/metrics")
+        self.assertEqual(str(bot.dlq.path), "runtime/dlq")
+        runtime = _runtime_options(config)
+        self.assertEqual(runtime["mode"], "polling")
+        self.assertEqual(runtime["webhook_path"], "/updates")
+        self.assertEqual((runtime["host"], runtime["port"]), ("0.0.0.0", 9090))
 
 
 if __name__ == "__main__":

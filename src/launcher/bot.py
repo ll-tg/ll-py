@@ -1,14 +1,9 @@
-import os
-
 from ll_py import Bot
+from ll_py.cli import _bot_from_config
 
 
 def build_bot(config: dict) -> Bot:
-    token = config.get("telegram", {}).get("token") or os.environ.get("TELEGRAM_BOT_TOKEN")
-    if not token:
-        raise ValueError("set telegram.token or TELEGRAM_BOT_TOKEN")
-
-    bot = Bot.from_token(token)
+    bot = _bot_from_config(config)
 
     @bot.command("start")
     async def start(ctx):

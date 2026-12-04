@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import contextvars
 import inspect
 import math
 import re
@@ -240,7 +241,24 @@ class UpdateContext:
 
     async def call(self, method: str, **params: Any) -> Any:
         """Call a Telegram Bot API method without blocking the event loop."""
-        return await asyncio.to_thread(self.bot.api.call, method, **params)
+        return await self._checkpointed_action(
+            lambda: asyncio.to_thread(self.bot.api.call, method, **params)
+        )
+
+    async def _checkpointed_action(self, operation):
+        """Return prior results on retry and fsync each newly completed API action."""
+        state = self.bot._action_progress_context.get(None)
+        if state is None or state.get("update_id") != self.update.get("update_id"):
+            return await operation()
+        index = state["_action_cursor"]
+        state["_action_cursor"] += 1
+        results = state.setdefault("_action_results", [])
+        if index < len(results):
+            return results[index]
+        result = await operation()
+        results.append(result)
+        self.bot.spool.save_action_results(state["update_id"], results)
+        return result
 
     async def send(self, text: str, *modifiers: Any, **kwargs: Any) -> Any:
         """Send text to the current chat, with canonical modifiers or compact buttons."""
@@ -410,6 +428,8 @@ class UpdateContext:
                 "sendDocument",
                 "sendVideo",
                 "sendAudio",
+                "sendAnimation",
+                "sendVoice",
                 "sendLocation",
                 "sendPoll",
                 "sendMediaGroup",
@@ -426,7 +446,10 @@ class UpdateContext:
                     canonical == "sendMessage"
                     and len(action_args) >= 2
                     or canonical
-                    in {"sendPhoto", "sendDocument", "sendVideo", "sendAudio"}
+                    in {
+                        "sendPhoto", "sendDocument", "sendVideo", "sendAudio",
+                        "sendAnimation", "sendVoice",
+                    }
                     and len(action_args) >= 2
                     or canonical in {"sendPoll", "sendMediaGroup"}
                     and len(action_args) >= 2
@@ -436,7 +459,9 @@ class UpdateContext:
                 args = (self.chat_id, *args)
             elif canonical == "sendLocation" and len(action_args) == 2:
                 args = (self.chat_id, *args)
-        result = await asyncio.to_thread(self.bot.api.invoke, method, *args, **kwargs)
+        result = await self._checkpointed_action(
+            lambda: asyncio.to_thread(self.bot.api.invoke, method, *args, **kwargs)
+        )
         if pin_requested:
             if not isinstance(result, dict) or result.get("message_id") is None:
                 raise ValueError(
@@ -492,7 +517,7 @@ class UpdateContext:
             if not values:
                 raise TypeError("/send requires text")
             return await self.send(str(values[0]), *values[1:], **kwargs)
-        if name in {"photo", "document", "video", "audio"}:
+        if name in {"photo", "document", "video", "audio", "animation", "voice"}:
             if not values:
                 raise TypeError(f"/{name} requires media")
             media_key = name
@@ -779,6 +804,7 @@ class Bot:
         webhook_secret: str | None = None,
         storage=None,
         polling_timeout: int = 25,
+        polling_limit: int = 100,
         polling_offset_key: str = "telegram_polling_offset",
         dead_letter_max_bytes: int = 0,
         metrics_path: str = "/metrics",
@@ -801,18 +827,42 @@ class Bot:
         from .queue import BoundedQueue, DeadLetterQueue, DurableSpool, Metrics
 
         self.api, self.workers = api, max(1, min(workers, 9))
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
         self.queue = BoundedQueue(queue_capacity)
         self.spool, self.dlq = (
             DurableSpool(spool_path),
             DeadLetterQueue(dead_letter_path, dead_letter_max_bytes),
+        )
+        self._action_progress_context = contextvars.ContextVar(
+            f"ll_py_action_progress_{id(self)}", default=None
         )
         self.max_retries, self.webhook_secret, self.metrics = (
             max_retries,
             webhook_secret,
             Metrics(),
         )
+        if hasattr(self.api, "on_call"):
+            previous_callback = self.api.on_call
+
+            def observe_api_call(method, error, duration):
+                self.metrics.inc("telegram_requests_total")
+                if error is not None:
+                    self.metrics.inc("telegram_errors_total")
+                if callable(previous_callback):
+                    previous_callback(method, error, duration)
+
+            self.api.on_call = observe_api_call
         self.storage = storage
         self.polling_timeout = polling_timeout
+        if (
+            isinstance(polling_limit, bool)
+            or not isinstance(polling_limit, int)
+            or polling_limit < 0
+            or polling_limit > 100
+        ):
+            raise ValueError("polling_limit must be between 0 and 100")
+        self.polling_limit = polling_limit or 100
         self.polling_offset_key = polling_offset_key
         if (
             isinstance(retry_base_seconds, bool)
@@ -855,11 +905,13 @@ class Bot:
         self.shutdown_timeout = shutdown_timeout
         self.routes: list[tuple[str, str, Handler]] = []
         self._stop = asyncio.Event()
+        self._started_at = __import__("time").monotonic()
         self._reload_hooks = []
         self._tasks: list[asyncio.Task] = []
         self._server = None
         self._runtime_mode = None
         self._poll_task = None
+        self._poll_ready = False
         self._lease_task = None
         self._shared_queue_task = None
         self._lease_acquired = False
@@ -1010,29 +1062,35 @@ class Bot:
 
     def _handler(self, update):
         ctx = self._context(update)
+        message_events = {
+            "message",
+            "edited_message",
+            "channel_post",
+            "edited_channel_post",
+            "business_message",
+            "edited_business_message",
+        }
         for kind, pattern, fn in self.routes:
-            if kind == "route" and ctx.text == pattern:
+            if kind == "route" and ctx.event_name in message_events and ctx.text == pattern:
                 return fn, ctx
-        if ctx.text.startswith("/"):
-            command = ctx.text.split()[0].split("@", 1)[0][1:]
-            for kind, name, fn in self.routes:
-                if kind == "command" and name == command:
+            if kind == "command" and ctx.event_name in message_events and ctx.text.startswith("/"):
+                command = ctx.text.split()[0].split("@", 1)[0][1:]
+                if pattern == command:
                     return fn, ctx
-        for kind, name, fn in self.routes:
             if kind == "event" and ctx.event_name:
-                event, separator, expected = name.partition("\0")
+                event, separator, expected = pattern.partition("\0")
                 if event == ctx.event_name and (
                     not separator or expected == ctx.route_payload()
                 ):
                     return fn, ctx
-        if ctx.text:
-            for kind, pattern, fn in self.routes:
-                if (
-                    kind == "text"
-                    and not ctx.text.startswith("/")
-                    and (not pattern or pattern == ctx.text)
-                ):
-                    return fn, ctx
+            if (
+                kind == "text"
+                and ctx.event_name in message_events
+                and ctx.text
+                and not ctx.text.startswith("/")
+                and (not pattern or pattern == ctx.text)
+            ):
+                return fn, ctx
         return None, ctx
 
     async def handle(self, update: dict[str, Any]):
@@ -1210,6 +1268,9 @@ class Bot:
                 raise RuntimeError("another runtime currently owns the polling lease")
             self._lease_acquired = True
         try:
+            self.spool.validate_writable()
+            if mode == "polling":
+                self._initial_poll_offset = self._load_polling_offset()
             self._tasks = [
                 asyncio.create_task(self._worker()) for _ in range(self.workers)
             ]
@@ -1380,8 +1441,22 @@ class Bot:
         while True:
             if self._stop.is_set() and len(self.queue) == 0:
                 return
-            item = await asyncio.to_thread(self.queue.get)
+            item = await asyncio.to_thread(self.queue.get, 1.0, track_inflight=True)
             if not item:
+                continue
+            item.setdefault("_action_results", [])
+            item["_action_cursor"] = 0
+            if item.get("_dead_lettered"):
+                try:
+                    self._acknowledge_update(item["update_id"])
+                    self.metrics.inc("updates_dead_lettered_total")
+                    self.queue.task_done()
+                except Exception:
+                    self.metrics.inc("spool_ack_errors_total")
+                    self.queue.put_back(item, from_inflight=True)
+                    if self._stop.is_set():
+                        return
+                    await asyncio.sleep(1.0)
                 continue
             try:
                 if item.get("_policy_prepared"):
@@ -1391,66 +1466,93 @@ class Bot:
                     if update is None:
                         self._acknowledge_update(item["update_id"])
                         self.metrics.inc("updates_rejected_total")
+                        self.queue.task_done()
                         continue
                     item["update"] = update
                     item["_policy_prepared"] = True
-                await self.handle(update)
+                token = self._action_progress_context.set(item)
+                try:
+                    await self.handle(update)
+                finally:
+                    self._action_progress_context.reset(token)
                 self._acknowledge_update(item["update_id"])
                 self.metrics.inc("updates_processed_total")
-            except Exception:
+                self.metrics.inc("queue_processed_total")
+                self.queue.task_done()
+            except asyncio.CancelledError:
+                # Cancellation may arrive while a handler is awaiting an API call.
+                # Return the item to the queue before allowing shutdown to finish.
+                self.queue.put_back(item, from_inflight=True)
+                raise
+            except Exception as exc:
+                self.metrics.inc("queue_failed_total")
                 item["retries"] = item.get("retries", 0) + 1
                 if item["retries"] > self.max_retries:
                     try:
                         # Preserve the DLQ copy before removing the durable pending record.
-                        self.dlq.append(item)
+                        self.dlq.append({**item, "error": str(exc)})
                     except Exception:
                         self.metrics.inc("dead_letter_write_errors_total")
                         if self._stop.is_set():
-                            self.metrics.inc("updates_rejected_total")
-                            continue
-                        await asyncio.sleep(1.0)
-                        admitted = False
-                        while not self._stop.is_set():
-                            admitted = await asyncio.to_thread(
-                                self.queue.put, item, True, 1.0
-                            )
-                            if admitted:
-                                self.metrics.inc("updates_retried_total")
-                                break
-                        if not admitted:
-                            self.metrics.inc("updates_rejected_total")
+                            self.queue.put_back(item, from_inflight=True)
+                            return
+                        try:
+                            await asyncio.sleep(1.0)
+                        except asyncio.CancelledError:
+                            self.queue.put_back(item, from_inflight=True)
+                            raise
+                        self.queue.put_back(item, from_inflight=True)
+                        self.metrics.inc("updates_retried_total")
+                        self.metrics.inc("queue_retried_total")
+                        if self._stop.is_set():
+                            return
                         continue
                     while True:
                         try:
                             self._acknowledge_update(item["update_id"])
                             self.metrics.inc("updates_dead_lettered_total")
+                            self.metrics.inc("dead_letters_total")
+                            self.queue.task_done()
                             break
                         except Exception:
                             self.metrics.inc("spool_ack_errors_total")
                             if self._stop.is_set():
-                                break
+                                item["_dead_lettered"] = True
+                                self.queue.put_back(item, from_inflight=True)
+                                return
                             await asyncio.sleep(1.0)
                 else:
                     # Avoid a hot retry loop when application dependencies are failing.
                     attempt = min(item["retries"], 6)
-                    await asyncio.sleep(self.retry_base_seconds * (2 ** (attempt - 1)))
-                    while not self._stop.is_set():
-                        admitted = await asyncio.to_thread(
-                            self.queue.put, item, True, 1.0
-                        )
-                        if admitted:
-                            self.metrics.inc("updates_retried_total")
-                            break
-                    else:
-                        self.metrics.inc("updates_rejected_total")
+                    try:
+                        await asyncio.sleep(self.retry_base_seconds * (2 ** (attempt - 1)))
+                    except asyncio.CancelledError:
+                        self.queue.put_back(item, from_inflight=True)
+                        raise
+                    self.queue.put_back(item, from_inflight=True)
+                    self.metrics.inc("updates_retried_total")
+                    self.metrics.inc("queue_retried_total")
+                    if self._stop.is_set():
+                        return
 
-    async def _poll(self):
+    def _load_polling_offset(self) -> int:
         offset = 0
         if self.storage is not None:
-            try:
-                offset = int(self.storage.get(self.polling_offset_key) or 0)
-            except (TypeError, ValueError):
-                offset = 0
+            saved_offset = self.storage.get(self.polling_offset_key)
+            if saved_offset is not None:
+                if isinstance(saved_offset, bool) or not isinstance(saved_offset, (int, str)):
+                    raise ValueError("stored Telegram polling offset must be an integer")
+                try:
+                    offset = int(saved_offset)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("stored Telegram polling offset is invalid") from exc
+                if offset < 0 or (isinstance(saved_offset, str) and str(offset) != saved_offset):
+                    raise ValueError("stored Telegram polling offset is invalid")
+        return offset
+
+    async def _poll(self):
+        offset = getattr(self, "_initial_poll_offset", 0)
+        self._poll_ready = False
         backoff = min(max(self.retry_base_seconds, 0.05), 30.0)
         while not self._stop.is_set():
             try:
@@ -1468,16 +1570,21 @@ class Bot:
                 backoff = min(backoff * 2, 30.0)
         if self._stop.is_set():
             return
+        backoff = min(max(self.retry_base_seconds, 0.05), 30.0)
         while not self._stop.is_set():
             try:
+                self.metrics.inc("polling_requests_total")
                 updates = await asyncio.to_thread(
                     self.api.getUpdates,
                     offset=offset,
                     timeout=self.polling_timeout,
-                    limit=100,
+                    limit=self.polling_limit,
                 )
                 if self._stop.is_set():
                     return
+                self.metrics.inc("polling_success_total")
+                self._poll_ready = True
+                backoff = min(max(self.retry_base_seconds, 0.05), 30.0)
                 for update in updates or []:
                     # Telegram offsets acknowledge every lower update_id. Never move
                     # past a malformed/rejected update; doing so would lose it.
@@ -1489,10 +1596,18 @@ class Bot:
                         await asyncio.sleep(0.1)
                         break
                     offset = max(offset, update["update_id"] + 1)
-                    if self.storage is not None:
+                    if self.storage is not None and (
+                        self.spool.path is not None or self.shared_queue is not None
+                    ):
                         self.storage.set(self.polling_offset_key, offset)
             except Exception:
-                await asyncio.sleep(2)
+                self._poll_ready = False
+                self.metrics.inc("polling_errors_total")
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=backoff)
+                except asyncio.TimeoutError:
+                    pass
+                backoff = min(backoff * 2, 30.0)
 
     @staticmethod
     def valid_update(update: Any) -> bool:
@@ -1503,55 +1618,73 @@ class Bot:
         if (
             isinstance(update_id, bool)
             or not isinstance(update_id, int)
-            or update_id < 0
+            or update_id <= 0
+            or update_id > 9_223_372_036_854_775_807
         ):
             return False
-        event_keys = [
-            key
-            for key, value in update.items()
-            if key != "update_id" and isinstance(value, dict)
-        ]
-        return (
-            len(event_keys) == 1
-            and event_keys[0] in _EVENT_KEYS
-            and bool(update[event_keys[0]])
-        )
+        # Future Telegram event fields must not be rejected merely because this
+        # runtime has not yet added a route/context helper for them.
+        return True
 
-    def admit(self, update: dict[str, Any]) -> bool:
+    def admit(
+        self, update: dict[str, Any], *, return_status: bool = False
+    ) -> bool | tuple[bool, bool]:
         """Admit a Telegram update only when its envelope is well-formed."""
+        def result(accepted: bool, duplicate: bool = False):
+            return (accepted, duplicate) if return_status else accepted
+
         if not self.valid_update(update):
-            return False
+            return result(False)
         update_id = update["update_id"]
         now = __import__("time").monotonic()
         with self._seen_lock:
+            expired = sum(
+                now - at > self.dedup_window_seconds
+                for at in self._seen_updates.values()
+            )
             self._seen_updates = {
                 key: at for key, at in self._seen_updates.items()
                 if now - at <= self.dedup_window_seconds
             }
+            if expired:
+                self.metrics.inc("dedup_evictions_total", expired)
             if update_id in self._seen_updates:
                 self.metrics.inc("updates_duplicate_total")
-                return True
+                return result(True, duplicate=True)
             self._seen_updates[update_id] = now
-        item = {"update_id": update_id, "update": update, "retries": 0}
-        if self.shared_queue is not None:
-            if not self.shared_queue.enqueue(item):
-                with self._seen_lock:
+            while len(self._seen_updates) > max(1024, self.queue.capacity * 4):
+                self._seen_updates.pop(next(iter(self._seen_updates)))
+                self.metrics.inc("dedup_evictions_total")
+            item = {"update_id": update_id, "update": update, "retries": 0}
+            try:
+                if self.shared_queue is not None:
+                    accepted = self.shared_queue.enqueue(item)
+                else:
+                    # Serialize reservation and admission so concurrent duplicate
+                    # requests cannot be acknowledged before the first commit.
+                    self.spool.append(item)
+                    accepted = self.queue.put(item)
+                    if not accepted:
+                        try:
+                            self.spool.acknowledge(update_id)
+                        except Exception:
+                            # A failed rollback leaves a durable record; keep it
+                            # runnable in memory and report it as accepted.
+                            self.queue.put_back(item)
+                            accepted = True
+                if not accepted:
                     self._seen_updates.pop(update_id, None)
-                self.metrics.inc("updates_rejected_total")
-                return False
-            self.metrics.inc("updates_admitted_total")
-            return True
-        # Persist before exposing the update to workers. If bounded admission fails,
-        # remove the spool record so it cannot be replayed unexpectedly.
-        self.spool.append(item)
-        if not self.queue.put(item):
-            self.spool.acknowledge(update_id)
-            with self._seen_lock:
+                    self.metrics.inc("updates_rejected_total")
+                    self.metrics.inc("queue_rejected_total")
+                    return result(False)
+            except Exception:
                 self._seen_updates.pop(update_id, None)
-            self.metrics.inc("updates_rejected_total")
-            return False
-        self.metrics.inc("updates_admitted_total")
-        return True
+                self.metrics.inc("updates_rejected_total")
+                self.metrics.inc("queue_rejected_total")
+                return result(False)
+            self.metrics.inc("updates_admitted_total")
+            self.metrics.inc("queue_enqueued_total")
+            return result(True)
 
     def _acknowledge_update(self, update_id: int) -> None:
         self.spool.acknowledge(update_id)

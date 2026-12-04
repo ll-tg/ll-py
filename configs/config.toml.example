@@ -1,28 +1,33 @@
 listen = "127.0.0.1:8080"
 workers = 9
 queue_capacity = 1024
-spool_path = "runtime/updates.spool"
-dead_letter_path = "runtime/updates.dlq"
-dead_letter_max_bytes = 67108864
-metrics_path = "/metrics"
-max_retries = 5
-retry_base_seconds = 2.0
+queue_spool_path = "runtime/updates.spool"
 shutdown_timeout = 10.0
 dedup_window_seconds = 600
-webhook_path = "/telegram/webhook"
-webhook_secret = "replace-with-a-long-random-secret"
-mode = "webhook"
 
 [telegram]
 token = ""
+mode = "webhook"
+webhook_path = "/telegram/webhook"
 api_base = "https://api.telegram.org"
 api_timeout = 30
 rate_limit_per_second = 30
 api_retry_attempts = 2
 api_retry_base = 0.5
 file_root = "assets"
-polling_timeout = 25
+polling_timeout_seconds = 25
+polling_limit = 100
 polling_offset_path = "runtime/polling.offset"
+
+[security]
+webhook_secret = "replace-with-a-long-random-secret"
+
+[runtime]
+dead_letter_path = "runtime/updates.dlq"
+dead_letter_max_bytes = 67108864
+metrics_path = "/metrics"
+max_retries = 5
+retry_base_seconds = 2.0
 
 [tls]
 enabled = false
@@ -35,3 +40,7 @@ require_client_cert = false
 lease_path = "runtime/polling.lease"
 node_id = "node-1"
 lease_ttl_seconds = 15
+# For multi-node shared delivery, set the same member list and queue_dir on
+# every node; the shared filesystem must support cross-process flock and fsync.
+members = ["node-1"]
+# queue_dir = "runtime/cluster-inbox"

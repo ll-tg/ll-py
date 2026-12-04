@@ -32,6 +32,14 @@ class DurableSpool:
             fh.flush()
             os.fsync(fh.fileno())
 
+    def validate_writable(self) -> None:
+        """Create and fsync the configured log before accepting runtime traffic."""
+        if not self.path:
+            return
+        with self._lock, self.path.open("ab") as fh:
+            fh.flush()
+            os.fsync(fh.fileno())
+
     def acknowledge(self, update_id: int) -> None:
         if self.path:
             data = marshal.dumps({"update_id": update_id})
@@ -39,6 +47,16 @@ class DurableSpool:
                 fh.write(_HEADER.pack(2, len(data)) + data)
                 fh.flush()
                 os.fsync(fh.fileno())
+
+    def save_action_results(self, update_id: int, results: list[Any]) -> None:
+        """Durably checkpoint successful API actions for a still-pending update."""
+        if not self.path:
+            return
+        data = marshal.dumps({"update_id": update_id, "action_results": results})
+        with self._lock, self.path.open("ab") as fh:
+            fh.write(_HEADER.pack(3, len(data)) + data)
+            fh.flush()
+            os.fsync(fh.fileno())
 
     def replay(self) -> list[dict[str, Any]]:
         if not self.path or not self.path.exists():
@@ -72,6 +90,11 @@ class DurableSpool:
                     elif kind == 2 and "update_id" in obj:
                         update_id = int(obj["update_id"])
                         pending.pop(update_id, None)
+                    elif kind == 3 and "update_id" in obj:
+                        update_id = int(obj["update_id"])
+                        results = obj.get("action_results")
+                        if update_id in pending and isinstance(results, list):
+                            pending[update_id]["_action_results"] = results
                     else:
                         raise ValueError("unknown or malformed spool frame")
                 except (EOFError, TypeError, ValueError, OverflowError):
@@ -94,7 +117,7 @@ class DeadLetterQueue(DurableSpool):
 
     def append(self, item: dict[str, Any]) -> None:
         if not self.path:
-            return
+            raise OSError("dead-letter queue is not configured")
         data = marshal.dumps(item)
         frame_size = _HEADER.size + len(data)
         with self._lock:
@@ -136,20 +159,62 @@ class DeadLetterQueue(DurableSpool):
 
 
 class Metrics:
+    _COUNTER_NAMES = (
+        "queue_enqueued_total",
+        "queue_rejected_total",
+        "queue_processed_total",
+        "queue_failed_total",
+        "queue_retried_total",
+        "dead_letters_total",
+        "webhook_accepted_total",
+        "webhook_rejected_total",
+        "polling_requests_total",
+        "polling_errors_total",
+        "telegram_requests_total",
+        "telegram_errors_total",
+        "policy_errors_total",
+        "policy_rejected_total",
+        "dedup_evictions_total",
+        "dead_letter_write_errors_total",
+        "lease_lost_total",
+        "polling_success_total",
+        "shared_queue_errors_total",
+        "spool_ack_errors_total",
+        "updates_admitted_total",
+        "updates_dead_lettered_total",
+        "updates_duplicate_total",
+        "updates_processed_total",
+        "updates_rejected_total",
+        "updates_retried_total",
+        "webhook_requests_total",
+    )
+
     def __init__(self):
         self._values = Counter()
+        self._gauges: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def inc(self, name: str, value: int = 1):
         with self._lock:
             self._values[name] += value
 
+    def set_gauge(self, name: str, value: int | float):
+        with self._lock:
+            self._gauges[name] = value
+
     def render(self) -> str:
         with self._lock:
-            return "".join(
+            counters = "".join(
                 f"# TYPE ll_py_{k} counter\nll_py_{k} {v}\n"
-                for k, v in self._values.items()
+                for k in sorted(set(self._COUNTER_NAMES) | self._values.keys())
+                for v in (self._values.get(k, 0),)
             )
+            gauges = "".join(
+                f"# TYPE ll_py_{k} gauge\nll_py_{k} {v}\n"
+                for k in sorted(self._gauges)
+                for v in (self._gauges[k],)
+            )
+            return counters + gauges
 
 
 class BoundedQueue:
@@ -157,6 +222,7 @@ class BoundedQueue:
         if capacity < 1:
             raise ValueError("capacity must be positive")
         self._items, self.capacity, self._cv = deque(), capacity, threading.Condition()
+        self._inflight = 0
 
     def put(
         self, item: dict[str, Any], block: bool = False, timeout: float | None = None
@@ -164,11 +230,11 @@ class BoundedQueue:
         """Add an item, waiting for capacity when ``block`` is true."""
         with self._cv:
             if not block:
-                if len(self._items) >= self.capacity:
+                if len(self._items) + self._inflight >= self.capacity:
                     return False
             else:
                 deadline = None if timeout is None else time.monotonic() + timeout
-                while len(self._items) >= self.capacity:
+                while len(self._items) + self._inflight >= self.capacity:
                     remaining = (
                         None if deadline is None else deadline - time.monotonic()
                     )
@@ -179,7 +245,7 @@ class BoundedQueue:
             self._cv.notify_all()
             return True
 
-    def get(self, timeout: float = 1.0):
+    def get(self, timeout: float = 1.0, *, track_inflight: bool = False):
         with self._cv:
             end = time.monotonic() + timeout
             while not self._items:
@@ -188,8 +254,30 @@ class BoundedQueue:
                     return None
                 self._cv.wait(remaining)
             item = self._items.popleft()
+            if track_inflight:
+                self._inflight += 1
             self._cv.notify_all()
             return item
+
+    def put_back(self, item: dict[str, Any], *, from_inflight: bool = False) -> None:
+        """Reinsert work already removed by a worker, even during shutdown."""
+        with self._cv:
+            if from_inflight and self._inflight:
+                self._inflight -= 1
+            self._items.appendleft(item)
+            self._cv.notify_all()
+
+    def task_done(self) -> None:
+        """Release one worker slot after an item has been durably completed."""
+        with self._cv:
+            if self._inflight:
+                self._inflight -= 1
+            self._cv.notify_all()
+
+    @property
+    def inflight(self) -> int:
+        with self._cv:
+            return self._inflight
 
     def __len__(self):
         with self._cv:

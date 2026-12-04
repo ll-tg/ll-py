@@ -18,7 +18,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .schema_validation import normalize_aliases, validate_parameters
 
@@ -504,6 +504,8 @@ _POSITIONAL = {
     "sendDocument": ("chat_id", "document"),
     "sendVideo": ("chat_id", "video"),
     "sendAudio": ("chat_id", "audio"),
+    "sendAnimation": ("chat_id", "animation"),
+    "sendVoice": ("chat_id", "voice"),
     "sendLocation": ("chat_id", "latitude", "longitude"),
     "sendPoll": ("chat_id", "question", "options"),
     "sendMediaGroup": ("chat_id", "media"),
@@ -523,6 +525,8 @@ _CANONICAL_ROUTES = {
     "sendDocument": "document",
     "sendVideo": "video",
     "sendAudio": "audio",
+    "sendAnimation": "animation",
+    "sendVoice": "voice",
     "sendLocation": "location",
     "sendPoll": "poll",
     "sendMediaGroup": "album",
@@ -648,10 +652,15 @@ class TelegramClient:
     rate_limit_per_second: float = 30.0
     retry_attempts: int = 0
     retry_base: float = 0.5
+    on_call: Callable[[str, Exception | None, float], None] | None = None
     _rate_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
     )
     _last_request_at: float = field(default=0.0, init=False, repr=False)
+    _checked_update_mode: str | None = field(default=None, init=False, repr=False)
+    _update_mode_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.schema is None:
@@ -762,27 +771,145 @@ class TelegramClient:
         """Call a Telegram method using application/x-www-form-urlencoded POST."""
         return self._request(method, params, http_method="POST")
 
+    def call_envelope(self, method: str, **params: Any) -> dict[str, Any]:
+        """Return Telegram's decoded success envelope instead of only `result`."""
+        return self._request(method, params, http_method="POST", return_envelope=True)
+
+    def call_get_envelope(self, method: str, **params: Any) -> dict[str, Any]:
+        """GET variant of :meth:`call_envelope`."""
+        return self._request(method, params, http_method="GET", return_envelope=True)
+
     def call_checked(self, method: str, **params: Any) -> Any:
         """Schema-validate and call; `call` also validates when a schema is loaded."""
         if self.schema is None:
             raise ValueError("schema-checked calls require a Telegram API schema")
-        return self.call(method, **params)
+        return self._checked_call(method, lambda: self.call(method, **params))
 
     def call_get_checked(self, method: str, **params: Any) -> Any:
         if self.schema is None:
             raise ValueError("schema-checked calls require a Telegram API schema")
-        return self.call_get(method, **params)
+        return self._checked_call(method, lambda: self.call_get(method, **params))
 
     def call_form_checked(self, method: str, **params: Any) -> Any:
         if self.schema is None:
             raise ValueError("schema-checked calls require a Telegram API schema")
-        return self.call_form(method, **params)
+        return self._checked_call(method, lambda: self.call_form(method, **params))
 
-    def _request(self, method: str, params: dict[str, Any], *, http_method: str) -> Any:
+    def call_envelope_checked(self, method: str, **params: Any) -> dict[str, Any]:
+        if self.schema is None:
+            raise ValueError("schema-checked calls require a Telegram API schema")
+        return self._checked_call(
+            method, lambda: self.call_envelope(method, **params)
+        )
+
+    def call_get_envelope_checked(self, method: str, **params: Any) -> dict[str, Any]:
+        if self.schema is None:
+            raise ValueError("schema-checked calls require a Telegram API schema")
+        return self._checked_call(
+            method, lambda: self.call_get_envelope(method, **params)
+        )
+
+    def call_json(self, method: str, payload: dict[str, Any]) -> Any:
+        """Call a Telegram method with an application/json object body."""
+        if not isinstance(payload, dict):
+            raise ValueError("Telegram JSON payload must be an object")
+        method, params = self._validated_params(method, payload)
+        try:
+            body = json.dumps(params, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Telegram JSON payload is not serializable") from exc
+        request = urllib.request.Request(
+            f"{self.api_base.rstrip('/')}/bot{self.token}/{method}",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        return self._send_request(method, request)
+
+    def call_json_checked(self, method: str, payload: dict[str, Any]) -> Any:
+        if self.schema is None:
+            raise ValueError("schema-checked calls require a Telegram API schema")
+        return self._checked_call(method, lambda: self.call_json(method, payload))
+
+    def call_multipart(
+        self,
+        method: str,
+        params: dict[str, Any],
+        files: dict[str, bytes | tuple[str, bytes]],
+    ) -> Any:
+        """Call using in-memory file parts; file values may include a filename."""
+        if not isinstance(params, dict) or not isinstance(files, dict):
+            raise ValueError("multipart parameters and files must be objects")
+        method, params = self._validated_params(method, params)
+        normalized_files: dict[str, tuple[str, bytes]] = {}
+        for name, upload in files.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("multipart file field names must be non-empty strings")
+            if isinstance(upload, bytes):
+                normalized_files[name] = (name, upload)
+            elif (
+                isinstance(upload, tuple)
+                and len(upload) == 2
+                and isinstance(upload[0], str)
+                and upload[0]
+                and isinstance(upload[1], bytes)
+            ):
+                normalized_files[name] = upload
+            else:
+                raise ValueError("multipart files must be bytes or (filename, bytes) pairs")
+        _validate_multipart_sizes(method, normalized_files)
+        values = {
+            key: self._encode(value)
+            for key, value in params.items()
+            if value is not None
+        }
+        body, content_type = self._multipart(values, normalized_files)
+        request = urllib.request.Request(
+            f"{self.api_base.rstrip('/')}/bot{self.token}/{method}",
+            data=body,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
+        return self._send_request(method, request)
+
+    def call_multipart_checked(
+        self,
+        method: str,
+        params: dict[str, Any],
+        files: dict[str, bytes | tuple[str, bytes]],
+    ) -> Any:
+        if self.schema is None:
+            raise ValueError("schema-checked calls require a Telegram API schema")
+        return self._checked_call(
+            method, lambda: self.call_multipart(method, params, files)
+        )
+
+    def reset_update_mode(self) -> None:
+        """Forget checked polling/webhook state after an externally managed change."""
+        with self._update_mode_lock:
+            self._checked_update_mode = None
+
+    def _checked_call(self, method: str, operation: Callable[[], Any]) -> Any:
+        canonical = self.canonical_method(method)
+        with self._update_mode_lock:
+            if canonical == "getUpdates" and self._checked_update_mode == "webhook":
+                raise ValueError("getUpdates cannot be used while webhook mode is active")
+            if canonical == "setWebhook" and self._checked_update_mode == "polling":
+                raise ValueError("setWebhook cannot be used while polling mode is active")
+            result = operation()
+            if canonical == "getUpdates":
+                self._checked_update_mode = "polling"
+            elif canonical == "setWebhook":
+                self._checked_update_mode = "webhook"
+            elif canonical == "deleteWebhook":
+                self._checked_update_mode = None
+            return result
+
+    def _validated_params(
+        self, method: str, params: dict[str, Any]
+    ) -> tuple[str, dict[str, Any]]:
         method = self.canonical_method(method)
         _validate_method_params(method, params)
-        # Unknown fields may be opted into for a known method, but the
-        # parameter escape hatch must never turn an unknown method into a call.
         if self.schema is not None and method not in self._method_names():
             raise ValueError(f"unknown Telegram method: {method}")
         if self.schema is not None:
@@ -792,7 +919,90 @@ class TelegramClient:
                 self.schema,
                 allow_unknown_parameters=self.allow_unknown_parameters,
             )
-        params = normalize_aliases(params)
+        return method, normalize_aliases(params)
+
+    def _send_request(
+        self, method: str, request: urllib.request.Request, *, return_envelope=False
+    ) -> Any:
+        started = time.monotonic()
+        error = None
+        try:
+            return self._perform_request(method, request, return_envelope=return_envelope)
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            callback = self.on_call
+            if callback is not None:
+                try:
+                    callback(method, error, max(0.0, time.monotonic() - started))
+                except Exception:
+                    pass
+
+    def _perform_request(
+        self, method: str, request: urllib.request.Request, *, return_envelope=False
+    ) -> Any:
+        if (
+            isinstance(self.retry_attempts, bool)
+            or not isinstance(self.retry_attempts, int)
+            or self.retry_attempts < 0
+        ):
+            raise ValueError("retry_attempts must be a non-negative integer")
+        if not math.isfinite(self.retry_base) or self.retry_base < 0:
+            raise ValueError("retry_base must be a finite non-negative number")
+        kwargs = {"timeout": self.timeout}
+        if self.tls_context is not None:
+            kwargs["context"] = self.tls_context
+        try:
+            self._wait_for_rate_limit()
+            with urllib.request.urlopen(request, **kwargs) as response:
+                raw_response = response.read(_TELEGRAM_RESPONSE_MAX_BYTES + 1)
+                if len(raw_response) > _TELEGRAM_RESPONSE_MAX_BYTES:
+                    raise TelegramAPIError(
+                        "Telegram response exceeds the 8 MiB response limit"
+                    )
+                payload = json.loads(raw_response)
+        except urllib.error.HTTPError as exc:
+            try:
+                error_body = exc.read(_TELEGRAM_RESPONSE_MAX_BYTES + 1)
+                error_payload = (
+                    json.loads(error_body)
+                    if len(error_body) <= _TELEGRAM_RESPONSE_MAX_BYTES
+                    else {}
+                )
+            except (ValueError, OSError):
+                error_payload = {}
+            parameters = error_payload.get("parameters") or {}
+            raise TelegramAPIError(
+                error_payload.get("description", f"Telegram HTTP error {exc.code}"),
+                error_code=exc.code,
+                retry_after=parameters.get("retry_after"),
+                description=error_payload.get("description"),
+                migrate_to_chat_id=parameters.get("migrate_to_chat_id"),
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            message = str(exc).replace(self.token, "[REDACTED]")
+            raise TelegramAPIError(f"Telegram transport error: {message}") from exc
+        if not payload.get("ok"):
+            parameters = payload.get("parameters") or {}
+            raise TelegramAPIError(
+                payload.get("description", "Telegram request failed"),
+                error_code=payload.get("error_code"),
+                retry_after=parameters.get("retry_after"),
+                description=payload.get("description"),
+                migrate_to_chat_id=parameters.get("migrate_to_chat_id"),
+            )
+        return payload if return_envelope else payload.get("result")
+
+    def _request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        http_method: str,
+        return_envelope: bool = False,
+    ) -> Any:
+        method, params = self._validated_params(method, params)
         url = f"{self.api_base.rstrip('/')}/bot{self.token}/{method}"
         values: dict[str, Any] = {}
         files: dict[str, tuple[str, bytes]] = {}
@@ -836,62 +1046,7 @@ class TelegramClient:
             request = urllib.request.Request(url, headers=headers, method="GET")
         else:
             request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        if (
-            isinstance(self.retry_attempts, bool)
-            or not isinstance(self.retry_attempts, int)
-            or self.retry_attempts < 0
-        ):
-            raise ValueError("retry_attempts must be a non-negative integer")
-        if not math.isfinite(self.retry_base) or self.retry_base < 0:
-            raise ValueError("retry_base must be a finite non-negative number")
-        kwargs = {"timeout": self.timeout}
-        if self.tls_context is not None:
-            kwargs["context"] = self.tls_context
-        # The canonical client does not retry Telegram or transport failures.
-        for attempt in range(1):
-            try:
-                self._wait_for_rate_limit()
-                with urllib.request.urlopen(request, **kwargs) as response:
-                    raw_response = response.read(_TELEGRAM_RESPONSE_MAX_BYTES + 1)
-                    if len(raw_response) > _TELEGRAM_RESPONSE_MAX_BYTES:
-                        raise TelegramAPIError(
-                            "Telegram response exceeds the 8 MiB response limit"
-                        )
-                    payload = json.loads(raw_response)
-            except urllib.error.HTTPError as exc:
-                # Telegram may encode retry_after in the JSON body of an HTTP 429.
-                try:
-                    error_body = exc.read(_TELEGRAM_RESPONSE_MAX_BYTES + 1)
-                    error_payload = (
-                        json.loads(error_body)
-                        if len(error_body) <= _TELEGRAM_RESPONSE_MAX_BYTES
-                        else {}
-                    )
-                except (ValueError, OSError):
-                    error_payload = {}
-                retry_after = (error_payload.get("parameters") or {}).get("retry_after")
-                raise TelegramAPIError(
-                    error_payload.get("description", f"Telegram HTTP error {exc.code}"),
-                    error_code=exc.code,
-                    retry_after=retry_after,
-                    description=error_payload.get("description"),
-                    migrate_to_chat_id=(error_payload.get("parameters") or {}).get("migrate_to_chat_id"),
-                ) from exc
-            except (urllib.error.URLError, TimeoutError) as exc:
-                message = str(exc).replace(self.token, "[REDACTED]")
-                raise TelegramAPIError(f"Telegram transport error: {message}") from exc
-            if not payload.get("ok"):
-                parameters = payload.get("parameters") or {}
-                retry_after = parameters.get("retry_after")
-                raise TelegramAPIError(
-                    payload.get("description", "Telegram request failed"),
-                    error_code=payload.get("error_code"),
-                    retry_after=retry_after,
-                    description=payload.get("description"),
-                    migrate_to_chat_id=parameters.get("migrate_to_chat_id"),
-                )
-            return payload.get("result")
-        raise AssertionError("unreachable retry state")
+        return self._send_request(method, request, return_envelope=return_envelope)
 
     @staticmethod
     def _encode(value: Any) -> Any:
@@ -946,9 +1101,9 @@ class TelegramClient:
                 info = os.fstat(file_fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("upload is not a regular file")
-                limit = 16 * 1024 * 1024
+                limit = 50 * 1024 * 1024
                 if info.st_size > limit:
-                    raise ValueError("upload exceeds the 16 MiB limit")
+                    raise ValueError("upload exceeds the 50 MiB limit")
                 chunks = bytearray()
                 while len(chunks) <= limit:
                     block = os.read(file_fd, min(1024 * 1024, limit + 1 - len(chunks)))
@@ -956,7 +1111,7 @@ class TelegramClient:
                         break
                     chunks.extend(block)
                 if len(chunks) > limit:
-                    raise ValueError("upload exceeds the 16 MiB limit")
+                    raise ValueError("upload exceeds the 50 MiB limit")
                 return parts[-1], bytes(chunks)
             finally:
                 os.close(file_fd)
@@ -1054,7 +1209,10 @@ class TelegramClient:
                 raise
             fields = ()
         if (
-            method in ("sendPhoto", "sendDocument", "sendVideo", "sendAudio")
+            method in (
+                "sendPhoto", "sendDocument", "sendVideo", "sendAudio",
+                "sendAnimation", "sendVoice",
+            )
             and len(positional) >= 2
         ):
             media_start = 1 if len(positional) >= 3 else 0

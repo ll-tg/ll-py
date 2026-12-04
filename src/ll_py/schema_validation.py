@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -108,8 +109,12 @@ def value_matches(
             if isinstance(value, bool):
                 return True
             continue
-        if union_item in {"String", "InputFile"}:
+        if union_item == "String":
             if isinstance(value, str):
+                return True
+            continue
+        if union_item == "InputFile":
+            if isinstance(value, (str, os.PathLike)):
                 return True
             continue
         if not isinstance(value, dict):
