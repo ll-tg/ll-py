@@ -484,6 +484,33 @@ def _split_sequence(value: str, line: int) -> list[str]:
     return parts
 
 
+def _has_top_level_pipe(value: str) -> bool:
+    """Return whether a pipe separates top-level values rather than quoted data."""
+    quote = False
+    escaped = False
+    stack: list[str] = []
+    pairs = {"[": "]", "{": "}", "(": ")"}
+    for ch in value:
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = False
+            continue
+        if ch == '"':
+            quote = True
+        elif ch in pairs:
+            stack.append(pairs[ch])
+        elif ch in "]})":
+            if stack and stack[-1] == ch:
+                stack.pop()
+        elif ch == "|" and not stack:
+            return True
+    return False
+
+
 def _parse_value(raw: str, line: int) -> Any:
     raw = raw.strip()
     if not raw:
@@ -1281,7 +1308,7 @@ def _parse_route(
                 )
             )
         kind, target, values, modifiers = "event_api", "inline_query", tuple(parsed), ()
-    elif "|" in raw_action:
+    elif _has_top_level_pipe(raw_action):
         parts = _split_sequence(raw_action, line)
         first = _split_atoms(parts[0], line)
         if not first or not first[0].startswith('"'):

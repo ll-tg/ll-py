@@ -239,6 +239,19 @@ class PythonParityTests(unittest.TestCase):
         self.assertEqual([route.pattern for route in program.routes], ["/start", "text"])
         self.assertEqual(program.routes[0].values, ("Hello {chat_id}",))
 
+    def test_shortest_pipe_in_quoted_values_is_not_a_media_sequence(self):
+        program = parse(
+            'text "left | right"\n/send "Choose | continue"\n'
+            '/welcome "Welcome | hello" | photo:https://example.com/a.jpg',
+            schema=SCHEMA,
+        )
+        self.assertEqual(program.routes[0].kind, "inline")
+        self.assertEqual(program.routes[0].values, ("left | right",))
+        self.assertEqual(program.routes[1].kind, "api")
+        self.assertEqual(program.routes[1].values, ("Choose | continue",))
+        self.assertEqual(program.routes[2].kind, "sequence")
+        self.assertEqual(program.routes[2].values[0], "Welcome | hello")
+
     def test_nested_update_placeholders_support_objects_and_arrays(self):
         api = FakeAPI()
         bot = Bot(api)
