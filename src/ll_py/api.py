@@ -42,9 +42,12 @@ class TelegramAPIError(RuntimeError):
         *,
         error_code: int | None = None,
         retry_after: int | None = None,
+        description: str | None = None,
+        migrate_to_chat_id: int | None = None,
     ):
         super().__init__(message)
         self.error_code, self.retry_after = error_code, retry_after
+        self.description, self.migrate_to_chat_id = description, migrate_to_chat_id
 
 
 def _validate_method_params(method: str, params: dict[str, Any]) -> None:
@@ -621,7 +624,7 @@ class TelegramClient:
     tls_context: ssl.SSLContext | None = None
     file_root: str | None = None
     rate_limit_per_second: float = 30.0
-    retry_attempts: int = 2
+    retry_attempts: int = 0
     retry_base: float = 0.5
     _rate_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False
@@ -727,6 +730,33 @@ class TelegramClient:
         )
 
     def call(self, method: str, **params: Any) -> Any:
+        return self._request(method, params, http_method="POST")
+
+    def call_get(self, method: str, **params: Any) -> Any:
+        """Call a Telegram method using query parameters over HTTP GET."""
+        return self._request(method, params, http_method="GET")
+
+    def call_form(self, method: str, **params: Any) -> Any:
+        """Call a Telegram method using application/x-www-form-urlencoded POST."""
+        return self._request(method, params, http_method="POST")
+
+    def call_checked(self, method: str, **params: Any) -> Any:
+        """Schema-validate and call; `call` also validates when a schema is loaded."""
+        if self.schema is None:
+            raise ValueError("schema-checked calls require a Telegram API schema")
+        return self.call(method, **params)
+
+    def call_get_checked(self, method: str, **params: Any) -> Any:
+        if self.schema is None:
+            raise ValueError("schema-checked calls require a Telegram API schema")
+        return self.call_get(method, **params)
+
+    def call_form_checked(self, method: str, **params: Any) -> Any:
+        if self.schema is None:
+            raise ValueError("schema-checked calls require a Telegram API schema")
+        return self.call_form(method, **params)
+
+    def _request(self, method: str, params: dict[str, Any], *, http_method: str) -> Any:
         method = self.canonical_method(method)
         _validate_method_params(method, params)
         # Unknown fields may be opted into for a known method, but the
@@ -775,9 +805,14 @@ class TelegramClient:
         else:
             body = urllib.parse.urlencode(values).encode()
             content_type = "application/x-www-form-urlencoded"
-        request = urllib.request.Request(
-            url, data=body, headers={"Content-Type": content_type}
-        )
+        headers = {"Content-Type": content_type} if content_type else {}
+        if http_method == "GET":
+            if files:
+                raise ValueError("GET requests cannot upload local files")
+            url += "?" + urllib.parse.urlencode(values)
+            request = urllib.request.Request(url, headers=headers, method="GET")
+        else:
+            request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         if (
             isinstance(self.retry_attempts, bool)
             or not isinstance(self.retry_attempts, int)
@@ -789,7 +824,8 @@ class TelegramClient:
         kwargs = {"timeout": self.timeout}
         if self.tls_context is not None:
             kwargs["context"] = self.tls_context
-        for attempt in range(self.retry_attempts + 1):
+        # The canonical client does not retry Telegram or transport failures.
+        for attempt in range(1):
             try:
                 self._wait_for_rate_limit()
                 with urllib.request.urlopen(request, **kwargs) as response:
@@ -801,28 +837,25 @@ class TelegramClient:
                 except (ValueError, OSError):
                     error_payload = {}
                 retry_after = (error_payload.get("parameters") or {}).get("retry_after")
-                if exc.code == 429 and attempt < self.retry_attempts:
-                    delay = max(self.retry_base * (2**attempt), float(retry_after or 0))
-                    time.sleep(delay)
-                    continue
                 raise TelegramAPIError(
                     error_payload.get("description", f"Telegram HTTP error {exc.code}"),
                     error_code=exc.code,
                     retry_after=retry_after,
+                    description=error_payload.get("description"),
+                    migrate_to_chat_id=(error_payload.get("parameters") or {}).get("migrate_to_chat_id"),
                 ) from exc
             except (urllib.error.URLError, TimeoutError) as exc:
-                raise TelegramAPIError(f"Telegram transport error: {exc}") from exc
+                message = str(exc).replace(self.token, "[REDACTED]")
+                raise TelegramAPIError(f"Telegram transport error: {message}") from exc
             if not payload.get("ok"):
                 parameters = payload.get("parameters") or {}
                 retry_after = parameters.get("retry_after")
-                if payload.get("error_code") == 429 and attempt < self.retry_attempts:
-                    delay = max(self.retry_base * (2**attempt), float(retry_after or 0))
-                    time.sleep(delay)
-                    continue
                 raise TelegramAPIError(
                     payload.get("description", "Telegram request failed"),
                     error_code=payload.get("error_code"),
                     retry_after=retry_after,
+                    description=payload.get("description"),
+                    migrate_to_chat_id=parameters.get("migrate_to_chat_id"),
                 )
             return payload.get("result")
         raise AssertionError("unreachable retry state")

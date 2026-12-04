@@ -1,0 +1,2 @@
+# Optional dependency used by examples/requests_bot.py; install explicitly in your own environment.
+requests>=2.31

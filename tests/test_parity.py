@@ -9,6 +9,9 @@ import tempfile
 import threading
 import time
 import unittest
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
 from pathlib import Path
 
@@ -109,6 +112,80 @@ class LeaseProbe:
 
 
 class PythonParityTests(unittest.TestCase):
+    def test_api_get_form_checked_calls_and_structured_errors(self):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append(("GET", urlparse(self.path).path, parse_qs(urlparse(self.path).query)))
+                payload = json.dumps({"ok": True, "result": {"ok": 1}}).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                fields = parse_qs(body.decode())
+                received.append(("POST", self.headers.get("Content-Type"), fields))
+                if fields.get("text") == ["error"]:
+                    payload = json.dumps({
+                        "ok": False,
+                        "error_code": 429,
+                        "description": "slow down",
+                        "parameters": {"retry_after": 3, "migrate_to_chat_id": 8},
+                    }).encode()
+                    self.send_response(429)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                payload = json.dumps({"ok": True, "result": True}).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = TelegramClient(
+                "secret-token", api_base=f"http://127.0.0.1:{server.server_port}",
+                schema=SCHEMA, rate_limit_per_second=0,
+            )
+            self.assertEqual(
+                client.call_get_checked("sendMessage", chat_id=4, text="get"),
+                {"ok": 1},
+            )
+            self.assertTrue(client.call_form_checked("sendMessage", chat_id=4, text="hi & bye"))
+            self.assertEqual(received[0][0], "GET")
+            self.assertEqual(received[0][2], {"chat_id": ["4"], "text": ["get"]})
+            self.assertEqual(received[1][0], "POST")
+            self.assertIn("application/x-www-form-urlencoded", received[1][1])
+            self.assertEqual(received[1][2]["text"], ["hi & bye"])
+            with self.assertRaises(Exception) as caught:
+                client.call("sendMessage", chat_id=4, text="error")
+            self.assertEqual(caught.exception.error_code, 429)
+            self.assertEqual(caught.exception.description, "slow down")
+            self.assertEqual(caught.exception.retry_after, 3)
+            self.assertEqual(caught.exception.migrate_to_chat_id, 8)
+            with self.assertRaises(ValueError):
+                client.call_checked("notAMethod")
+        finally:
+            server.shutdown()
+            thread.join(2)
+            server.server_close()
+
+    def test_optional_python_dependency_uses_standard_import_and_async_thread(self):
+        from examples.requests_support import fetch_status
+
+        response = unittest.mock.Mock(status_code=204)
+        response.raise_for_status.return_value = None
+        with patch("examples.requests_support.requests.get", return_value=response) as get:
+            self.assertEqual(asyncio.run(fetch_status("https://example.test/")), 204)
+        get.assert_called_once_with("https://example.test/", timeout=5)
+
     def test_telegram_compatibility_aliases_normalize_recursively(self):
         self.assertEqual(
             normalize_aliases(
