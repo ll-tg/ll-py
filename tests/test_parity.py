@@ -1070,6 +1070,36 @@ class PythonParityTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_bot_every_is_lifecycle_managed_and_shutdown_awaits_callbacks(self):
+        async def run():
+            bot = Bot(object())
+            began = asyncio.Event()
+            release = asyncio.Event()
+            finished = asyncio.Event()
+
+            async def callback():
+                began.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+                    finished.set()
+                    raise
+
+            self.assertIs(bot.every(0.005, callback), bot)
+            await bot.start(mode="webhook", host="127.0.0.1", port=0)
+            await asyncio.wait_for(began.wait(), timeout=1)
+            with self.assertRaisesRegex(RuntimeError, "before bot start"):
+                bot.every(1, lambda: None)
+            stopping = asyncio.create_task(bot.shutdown())
+            await asyncio.sleep(0.01)
+            self.assertFalse(stopping.done())
+            release.set()
+            await asyncio.wait_for(stopping, timeout=2)
+            self.assertTrue(finished.is_set())
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

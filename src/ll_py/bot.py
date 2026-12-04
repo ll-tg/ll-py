@@ -8,6 +8,7 @@ import re
 import signal
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
+from .scheduler import IntervalScheduler
 
 Handler = Callable[["UpdateContext"], Awaitable[Any]]
 UpdateTransform = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
@@ -861,6 +862,15 @@ class Bot:
         self._lease_task = None
         self._shared_queue_task = None
         self._lease_acquired = False
+        self.scheduler = IntervalScheduler()
+        self._scheduler_started = False
+
+    def every(self, every_seconds: float, callback: Callable[[], object]):
+        """Register a native Python periodic callback before runtime startup."""
+        if self._scheduler_started:
+            raise RuntimeError("scheduled tasks must be registered before bot start")
+        self.scheduler.add(every_seconds, callback)
+        return self
 
     @classmethod
     def from_token(
@@ -1211,8 +1221,12 @@ class Bot:
                 ).start()
             else:
                 self._poll_task = asyncio.create_task(self._poll())
+            self.scheduler.start()
+            self._scheduler_started = True
         except BaseException:
             self._stop.set()
+            await self.scheduler.stop()
+            self._scheduler_started = False
             if self._poll_task:
                 self._poll_task.cancel()
             if self._server:
@@ -1252,6 +1266,8 @@ class Bot:
         await self._shutdown_runtime()
 
     async def _shutdown_runtime(self):
+        await self.scheduler.stop()
+        self._scheduler_started = False
         if self._server:
             server, self._server = self._server, None
             await asyncio.to_thread(server.shutdown)
