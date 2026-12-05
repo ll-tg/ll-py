@@ -187,6 +187,7 @@ class Metrics:
         "updates_rejected_total",
         "updates_retried_total",
         "webhook_requests_total",
+        "worker_restarts_total",
     )
 
     def __init__(self):

@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 _TLS_RELOAD_INTERVAL_SECONDS = 1.0
 _HTTP_HEADER_MAX_BYTES = 16 * 1024
+_HTTP_HEADER_TIMEOUT_SECONDS = 5.0
+_HTTP_CONNECTION_TIMEOUT_SECONDS = 15.0
 _WEBHOOK_BODY_MAX_BYTES = 4 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
 
@@ -101,6 +103,40 @@ class _LimitedHeaderReader:
         return line
 
 
+class _DeadlineHeaderReader:
+    """Enforce one elapsed-time budget across request line and header reads."""
+
+    def __init__(self, stream, connection, deadline: float):
+        self.stream = stream
+        self.connection = connection
+        self.deadline = deadline
+        self.finished = False
+
+    def finish(self) -> None:
+        self.finished = True
+        self.connection.settimeout(_HTTP_CONNECTION_TIMEOUT_SECONDS)
+
+    def readline(self, size: int = -1) -> bytes:
+        if self.finished:
+            return self.stream.readline(size)
+        result = bytearray()
+        while size < 0 or len(result) < size:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("HTTP request headers exceeded their absolute deadline")
+            self.connection.settimeout(remaining)
+            char = self.stream.read(1)
+            if not char:
+                break
+            result.extend(char)
+            if char == b"\n":
+                break
+        return bytes(result)
+
+    def read(self, size: int = -1) -> bytes:
+        return self.stream.read(size)
+
+
 def _secret_matches(provided: str | None, expected: str | None) -> bool:
     """Compare configured webhook secrets without a content-dependent early exit."""
     if expected is None:
@@ -151,7 +187,7 @@ class _WebhookHTTPServer(ThreadingHTTPServer):
 
     def get_request(self):
         request, client_address = super().get_request()
-        request.settimeout(15)
+        request.settimeout(_HTTP_CONNECTION_TIMEOUT_SECONDS)
         context = self.tls_context
         if context is None:
             return request, client_address
@@ -200,15 +236,29 @@ class WebhookServer:
         metrics_path = bot.metrics_path
 
         class Handler(BaseHTTPRequestHandler):
+            def handle_one_request(self):
+                original = self.rfile
+                deadline_reader = _DeadlineHeaderReader(
+                    original,
+                    self.connection,
+                    time.monotonic() + _HTTP_HEADER_TIMEOUT_SECONDS,
+                )
+                self.rfile = deadline_reader
+                try:
+                    return super().handle_one_request()
+                finally:
+                    self.rfile = original
+                    self.connection.settimeout(_HTTP_CONNECTION_TIMEOUT_SECONDS)
+
             def parse_request(self):
                 original = self.rfile
                 self.rfile = _LimitedHeaderReader(original, _HTTP_HEADER_MAX_BYTES)
-                self.connection.settimeout(5)
                 try:
                     return super().parse_request()
                 finally:
                     self.rfile = original
-                    self.connection.settimeout(15)
+                    if isinstance(original, _DeadlineHeaderReader):
+                        original.finish()
 
             def do_GET(self):
                 request_path = urlsplit(self.path).path

@@ -41,7 +41,11 @@ def _bot_from_config(
     telegram = config.get("telegram", {})
     security = config.get("security", {})
     runtime = config.get("runtime", {})
-    token = telegram.get("token") or os.environ.get("TELEGRAM_BOT_TOKEN")
+    token = (
+        config.get("_cli_token")
+        or os.environ.get("TELEGRAM_BOT_TOKEN")
+        or telegram.get("token")
+    )
     if not token:
         raise ValueError("set telegram.token or TELEGRAM_BOT_TOKEN")
     return Bot.from_token(
@@ -73,9 +77,10 @@ def _bot_from_config(
         ),
         max_retries=runtime.get("max_retries", config.get("max_retries", 5)),
         webhook_secret=(
-            security.get("webhook_secret")
-            or config.get("webhook_secret")
+            config.get("_cli_secret")
             or os.environ.get("TELEGRAM_WEBHOOK_SECRET")
+            or security.get("webhook_secret")
+            or config.get("webhook_secret")
         ),
         shutdown_timeout=config.get("shutdown_timeout", 10.0),
         lease=_lease_from_config(config),
@@ -104,13 +109,17 @@ def _execute_entrypoint(
     from .bot import Bot
 
     config = dict(config or {})
+    entrypoint_config = {
+        key: value for key, value in config.items()
+        if key not in {"_cli_token", "_cli_secret"}
+    }
     injected = {
         "__name__": "__main__",
         "__file__": str(entrypoint),
         "__package__": None,
         "Bot": Bot,
         "argparse": argparse,
-        "config": config,
+        "config": entrypoint_config,
         "os": os,
         "tomllib": tomllib,
     }
@@ -211,8 +220,47 @@ def _load_config(config_path: str | None) -> dict[str, Any]:
         return tomllib.load(fh)
 
 
-def _run_default(config_path: str | None) -> int:
-    cfg = _load_config(config_path)
+def _apply_runtime_overrides(
+    config: dict[str, Any], *, listen: str | None = None,
+    token: str | None = None, secret: str | None = None,
+) -> dict[str, Any]:
+    """Overlay Python-equivalent daemon flags without mutating loaded config."""
+    result = dict(config)
+    if listen is not None:
+        if not listen or ":" not in listen:
+            raise ValueError("--webhook/--listen requires HOST:PORT")
+        host, port = listen.rsplit(":", 1)
+        try:
+            port_number = int(port)
+        except ValueError as exc:
+            raise ValueError("--webhook/--listen port must be an integer") from exc
+        if not host or not 0 < port_number < 65536:
+            raise ValueError("--webhook/--listen requires a valid host and port")
+        result["listen"] = listen
+    if token is not None:
+        if not token:
+            raise ValueError("--token must not be empty")
+        telegram = dict(result.get("telegram", {}))
+        telegram["token"] = token
+        result["telegram"] = telegram
+        result["_cli_token"] = token
+    if secret is not None:
+        if not secret:
+            raise ValueError("--secret must not be empty")
+        security = dict(result.get("security", {}))
+        security["webhook_secret"] = secret
+        result["security"] = security
+        result["_cli_secret"] = secret
+    return result
+
+
+def _run_default(
+    config_path: str | None, *, listen: str | None = None,
+    token: str | None = None, secret: str | None = None,
+) -> int:
+    cfg = _apply_runtime_overrides(
+        _load_config(config_path), listen=listen, token=token, secret=secret
+    )
     tls = cfg.get("tls") if cfg.get("tls", {}).get("enabled", False) else None
     bot = _bot_from_config(cfg)
     from .examples import install_default_routes
@@ -277,6 +325,9 @@ def _config_from_args(config_path: str | None, forwarded: list[str]) -> str | No
 def main(argv=None):
     p = argparse.ArgumentParser(prog="lazygram")
     p.add_argument("--config")
+    p.add_argument("--webhook", "--listen", dest="listen", metavar="HOST:PORT")
+    p.add_argument("--token", help="override the Telegram bot token")
+    p.add_argument("--secret", help="override the Telegram webhook secret")
     p.add_argument(
         "--allow-block",
         action="append",
@@ -296,7 +347,9 @@ def main(argv=None):
         return 0
     if args.target == "run":
         try:
-            return _run_default(args.config)
+            return _run_default(
+                args.config, listen=args.listen, token=args.token, secret=args.secret
+            )
         except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
             p.error(str(exc))
 
@@ -304,7 +357,12 @@ def main(argv=None):
     if args.config:
         forwarded = ["--config", args.config, *forwarded]
     try:
-        config = _load_config(_config_from_args(args.config, forwarded))
+        config = _apply_runtime_overrides(
+            _load_config(_config_from_args(args.config, forwarded)),
+            listen=args.listen,
+            token=args.token,
+            secret=args.secret,
+        )
         if args.allow_block:
             forwarded = [
                 *forwarded,

@@ -4,6 +4,7 @@ import asyncio
 import copy
 import contextvars
 import inspect
+import logging
 import math
 import re
 import signal
@@ -12,6 +13,7 @@ from typing import Any, Awaitable, Callable
 from .scheduler import IntervalScheduler
 
 Handler = Callable[["UpdateContext"], Awaitable[Any]]
+_LOG = logging.getLogger(__name__)
 UpdateTransform = Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]]
 UpdateAuthorizer = Callable[[dict[str, Any]], bool | Awaitable[bool]]
 PolicyHook = Callable[[dict[str, Any]], Any | Awaitable[Any]]
@@ -913,6 +915,8 @@ class Bot:
         self._poll_task = None
         self._poll_ready = False
         self._lease_task = None
+        self._worker_supervisor_task = None
+        self._worker_claims: dict[asyncio.Task, dict[str, Any]] = {}
         self._shared_queue_task = None
         self._lease_acquired = False
         self.scheduler = IntervalScheduler()
@@ -1262,18 +1266,17 @@ class Bot:
             raise ValueError("mode must be 'polling' or 'webhook'")
         self._stop.clear()
         self._runtime_mode = mode
-        if mode == "polling" and self.lease is not None:
-            if not self.lease.acquire():
-                self._runtime_mode = None
-                raise RuntimeError("another runtime currently owns the polling lease")
-            self._lease_acquired = True
         try:
             self.spool.validate_writable()
             if mode == "polling":
                 self._initial_poll_offset = self._load_polling_offset()
             self._tasks = [
-                asyncio.create_task(self._worker()) for _ in range(self.workers)
+                asyncio.create_task(self._supervised_worker())
+                for _ in range(self.workers)
             ]
+            self._worker_supervisor_task = asyncio.create_task(
+                self._supervise_workers()
+            )
             if self.shared_queue is not None:
                 self.shared_queue.reset_delivered()
                 self._shared_queue_task = asyncio.create_task(
@@ -1284,8 +1287,6 @@ class Bot:
             # pool to progressively make room for every recovered record.
             for item in self.spool.replay():
                 await asyncio.to_thread(self.queue.put, item, True)
-            if mode == "polling" and self.lease is not None:
-                self._lease_task = asyncio.create_task(self._lease_heartbeat())
             if mode == "webhook":
                 from .server import WebhookServer
 
@@ -1296,10 +1297,20 @@ class Bot:
                 self._poll_task = asyncio.create_task(self._poll())
             self.scheduler.start()
             self._scheduler_started = True
+            if mode == "polling":
+                # Let the poll task reach its lease gate before start returns,
+                # without making startup wait for ownership to become available.
+                await asyncio.sleep(0)
         except BaseException:
             self._stop.set()
             await self.scheduler.stop()
             self._scheduler_started = False
+            if self._worker_supervisor_task:
+                self._worker_supervisor_task.cancel()
+                await asyncio.gather(
+                    self._worker_supervisor_task, return_exceptions=True
+                )
+                self._worker_supervisor_task = None
             if self._poll_task:
                 self._poll_task.cancel()
             if self._server:
@@ -1316,10 +1327,12 @@ class Bot:
                 self._lease_task.cancel()
                 await asyncio.gather(self._lease_task, return_exceptions=True)
             self._tasks = []
+            self._worker_claims.clear()
             self._poll_task = None
             self._lease_task = None
             self._shared_queue_task = None
             self._server = None
+            self._worker_supervisor_task = None
             self._runtime_mode = None
             if self._lease_acquired:
                 self.lease.release()
@@ -1342,6 +1355,10 @@ class Bot:
     async def _shutdown_runtime(self):
         await self.scheduler.stop()
         self._scheduler_started = False
+        if self._worker_supervisor_task:
+            supervisor, self._worker_supervisor_task = self._worker_supervisor_task, None
+            supervisor.cancel()
+            await asyncio.gather(supervisor, return_exceptions=True)
         if self._server:
             server, self._server = self._server, None
             await asyncio.to_thread(server.shutdown)
@@ -1372,6 +1389,55 @@ class Bot:
             self.lease.release()
             self._lease_acquired = False
         self._runtime_mode = None
+
+    async def _supervised_worker(self):
+        task = asyncio.current_task()
+        try:
+            await self._worker()
+        finally:
+            item = self._worker_claims.pop(task, None)
+            if item is not None:
+                self.queue.put_back(item, from_inflight=True)
+
+    async def _supervise_workers(self):
+        delay = 0.05
+        while not self._stop.is_set():
+            workers = tuple(self._tasks)
+            if not workers:
+                return
+            done, _ = await asyncio.wait(
+                workers, timeout=0.25, return_when=asyncio.FIRST_COMPLETED
+            )
+            if self._stop.is_set():
+                return
+            if not done:
+                continue
+            for index, task in enumerate(tuple(self._tasks)):
+                if not task.done() or self._stop.is_set():
+                    continue
+                try:
+                    error = task.exception()
+                except asyncio.CancelledError:
+                    error = RuntimeError("worker task was cancelled unexpectedly")
+                if error is None:
+                    _LOG.error("worker task exited unexpectedly; restarting slot")
+                else:
+                    _LOG.error(
+                        "worker task failed unexpectedly; restarting slot",
+                        exc_info=(type(error), error, error.__traceback__),
+                    )
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                if self._stop.is_set():
+                    return
+                replacement = asyncio.create_task(self._supervised_worker())
+                self._tasks[index] = replacement
+                self.metrics.inc("worker_restarts_total")
+                await asyncio.sleep(0)
+                delay = min(delay * 2, 30.0) if replacement.done() else 0.05
 
     async def _drain_shared_queue(self):
         while not self._stop.is_set():
@@ -1437,6 +1503,14 @@ class Bot:
             for sig in installed:
                 loop.remove_signal_handler(sig)
 
+    def _worker_task_done(self):
+        self._worker_claims.pop(asyncio.current_task(), None)
+        self.queue.task_done()
+
+    def _worker_put_back(self, item):
+        self._worker_claims.pop(asyncio.current_task(), None)
+        self.queue.put_back(item, from_inflight=True)
+
     async def _worker(self):
         while True:
             if self._stop.is_set() and len(self.queue) == 0:
@@ -1444,16 +1518,19 @@ class Bot:
             item = await asyncio.to_thread(self.queue.get, 1.0, track_inflight=True)
             if not item:
                 continue
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._worker_claims[current_task] = item
             item.setdefault("_action_results", [])
             item["_action_cursor"] = 0
             if item.get("_dead_lettered"):
                 try:
                     self._acknowledge_update(item["update_id"])
                     self.metrics.inc("updates_dead_lettered_total")
-                    self.queue.task_done()
+                    self._worker_task_done()
                 except Exception:
                     self.metrics.inc("spool_ack_errors_total")
-                    self.queue.put_back(item, from_inflight=True)
+                    self._worker_put_back(item)
                     if self._stop.is_set():
                         return
                     await asyncio.sleep(1.0)
@@ -1466,7 +1543,7 @@ class Bot:
                     if update is None:
                         self._acknowledge_update(item["update_id"])
                         self.metrics.inc("updates_rejected_total")
-                        self.queue.task_done()
+                        self._worker_task_done()
                         continue
                     item["update"] = update
                     item["_policy_prepared"] = True
@@ -1478,11 +1555,11 @@ class Bot:
                 self._acknowledge_update(item["update_id"])
                 self.metrics.inc("updates_processed_total")
                 self.metrics.inc("queue_processed_total")
-                self.queue.task_done()
+                self._worker_task_done()
             except asyncio.CancelledError:
                 # Cancellation may arrive while a handler is awaiting an API call.
                 # Return the item to the queue before allowing shutdown to finish.
-                self.queue.put_back(item, from_inflight=True)
+                self._worker_put_back(item)
                 raise
             except Exception as exc:
                 self.metrics.inc("queue_failed_total")
@@ -1494,14 +1571,14 @@ class Bot:
                     except Exception:
                         self.metrics.inc("dead_letter_write_errors_total")
                         if self._stop.is_set():
-                            self.queue.put_back(item, from_inflight=True)
+                            self._worker_put_back(item)
                             return
                         try:
                             await asyncio.sleep(1.0)
                         except asyncio.CancelledError:
-                            self.queue.put_back(item, from_inflight=True)
+                            self._worker_put_back(item)
                             raise
-                        self.queue.put_back(item, from_inflight=True)
+                        self._worker_put_back(item)
                         self.metrics.inc("updates_retried_total")
                         self.metrics.inc("queue_retried_total")
                         if self._stop.is_set():
@@ -1512,13 +1589,13 @@ class Bot:
                             self._acknowledge_update(item["update_id"])
                             self.metrics.inc("updates_dead_lettered_total")
                             self.metrics.inc("dead_letters_total")
-                            self.queue.task_done()
+                            self._worker_task_done()
                             break
                         except Exception:
                             self.metrics.inc("spool_ack_errors_total")
                             if self._stop.is_set():
                                 item["_dead_lettered"] = True
-                                self.queue.put_back(item, from_inflight=True)
+                                self._worker_put_back(item)
                                 return
                             await asyncio.sleep(1.0)
                 else:
@@ -1527,9 +1604,9 @@ class Bot:
                     try:
                         await asyncio.sleep(self.retry_base_seconds * (2 ** (attempt - 1)))
                     except asyncio.CancelledError:
-                        self.queue.put_back(item, from_inflight=True)
+                        self._worker_put_back(item)
                         raise
-                    self.queue.put_back(item, from_inflight=True)
+                    self._worker_put_back(item)
                     self.metrics.inc("updates_retried_total")
                     self.metrics.inc("queue_retried_total")
                     if self._stop.is_set():
@@ -1553,6 +1630,36 @@ class Bot:
     async def _poll(self):
         offset = getattr(self, "_initial_poll_offset", 0)
         self._poll_ready = False
+        if self.lease is not None:
+            error_backoff = 1.0
+            while not self._stop.is_set():
+                acquire_task = asyncio.create_task(asyncio.to_thread(self.lease.acquire))
+                raised = False
+                try:
+                    acquired = await asyncio.shield(acquire_task)
+                except asyncio.CancelledError:
+                    # to_thread cancellation does not stop the underlying call;
+                    # join it and release a late success before shutdown proceeds.
+                    acquired = await acquire_task
+                    if acquired:
+                        await asyncio.to_thread(self.lease.release)
+                    raise
+                except Exception:
+                    acquired = False
+                    raised = True
+                if acquired:
+                    self._lease_acquired = True
+                    self._lease_task = asyncio.create_task(self._lease_heartbeat())
+                    break
+                delay = error_backoff if raised else 1.0
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+                if raised:
+                    error_backoff = min(error_backoff * 2, 30.0)
+            if self._stop.is_set():
+                return
         backoff = min(max(self.retry_base_seconds, 0.05), 30.0)
         while not self._stop.is_set():
             try:

@@ -784,6 +784,60 @@ class PythonParityTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_polling_waits_for_lease_before_touching_telegram(self):
+        class DelayedLease:
+            ttl = 30
+
+            def __init__(self):
+                self.attempts = 0
+                self.second_attempt = threading.Event()
+                self.acquired = False
+                self.releases = 0
+
+            def acquire(self):
+                self.attempts += 1
+                if self.attempts == 1:
+                    return False
+                self.second_attempt.set()
+                self.acquired = True
+                return True
+
+            def renew(self):
+                return self.acquired
+
+            def release(self):
+                self.releases += 1
+                self.acquired = False
+
+        async def run():
+            calls = []
+            holder = {}
+            loop = asyncio.get_running_loop()
+
+            class API:
+                def deleteWebhook(self, **_kwargs):
+                    calls.append("deleteWebhook")
+                    return True
+
+                def getUpdates(self, **_kwargs):
+                    calls.append("getUpdates")
+                    loop.call_soon_threadsafe(holder["bot"].stop)
+                    return []
+
+            lease = DelayedLease()
+            bot = Bot(API(), lease=lease)
+            holder["bot"] = bot
+            await bot.start(mode="polling")
+            await asyncio.wait_for(asyncio.to_thread(lease.second_attempt.wait), timeout=3)
+            await asyncio.wait_for(bot._stop.wait(), timeout=3)
+            await bot.shutdown()
+            return lease, calls
+
+        lease, calls = asyncio.run(run())
+        self.assertEqual(lease.attempts, 2)
+        self.assertEqual(lease.releases, 1)
+        self.assertEqual(calls, ["deleteWebhook", "getUpdates"])
+
     def test_polling_retries_webhook_clear_before_requesting_updates(self):
         async def run():
             calls = []
@@ -837,12 +891,14 @@ class PythonParityTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_spool_writability_failure_aborts_startup_and_releases_lease(self):
+    def test_spool_writability_failure_aborts_before_lease_acquisition(self):
         class Lease:
             def __init__(self):
+                self.acquired = 0
                 self.released = 0
 
             def acquire(self):
+                self.acquired += 1
                 return True
 
             def release(self):
@@ -861,7 +917,8 @@ class PythonParityTests(unittest.TestCase):
                     await bot.start(mode="polling")
 
         asyncio.run(run())
-        self.assertEqual(lease.released, 1)
+        self.assertEqual(lease.acquired, 0)
+        self.assertEqual(lease.released, 0)
         self.assertFalse(bot._tasks)
         self.assertIsNone(bot._poll_task)
         self.assertIsNone(bot._runtime_mode)
@@ -1238,6 +1295,44 @@ class PythonParityTests(unittest.TestCase):
                         request_thread.join(3)
                     server.shutdown()
 
+    def test_worker_task_supervisor_replaces_failed_worker(self):
+        async def run():
+            bot = Bot(FakeAPI(), workers=1)
+            original_worker = bot._worker
+            starts = 0
+            processed = asyncio.Event()
+
+            async def fail_initial_worker():
+                nonlocal starts
+                starts += 1
+                if starts == 1:
+                    item = await asyncio.to_thread(
+                        bot.queue.get, 1.0, track_inflight=True
+                    )
+                    bot._worker_claims[asyncio.current_task()] = item
+                    raise RuntimeError("unexpected worker failure")
+                await original_worker()
+
+            async def handle(_update):
+                processed.set()
+
+            bot._worker = fail_initial_worker
+            bot.handle = handle
+            update = {"update_id": 812, "message": {"chat": {"id": 5}, "text": "resume"}}
+            self.assertTrue(bot.admit(update))
+            await bot.start(mode="webhook", host="127.0.0.1", port=0)
+            for _ in range(100):
+                if bot.metrics._values["worker_restarts_total"] and starts >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(bot.metrics._values["worker_restarts_total"], 1)
+            self.assertGreaterEqual(starts, 2)
+            await asyncio.wait_for(processed.wait(), timeout=2)
+            self.assertEqual(bot.queue.inflight, 0)
+            await bot.shutdown()
+
+        asyncio.run(run())
+
     def test_readiness_requires_every_worker_and_the_selected_transport(self):
         from types import SimpleNamespace
         from ll_py.server import WebhookServer
@@ -1503,8 +1598,8 @@ class PythonParityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             lease = asyncio.run(run(directory))
-        self.assertEqual(lease.acquire_calls, 1)
-        self.assertEqual(lease.release_calls, 1)
+        self.assertEqual(lease.acquire_calls, 0)
+        self.assertEqual(lease.release_calls, 0)
 
     def test_shutdown_waits_for_workers_and_releases_polling_lease(self):
         async def run():
@@ -1632,6 +1727,47 @@ class PythonParityTests(unittest.TestCase):
                 self.assertEqual(len(bot.queue), 0)
             finally:
                 await bot.shutdown()
+
+        asyncio.run(run())
+
+    def test_webhook_absolute_header_deadline_covers_request_line_and_not_body(self):
+        from http.client import HTTPConnection
+
+        async def run():
+            with patch("ll_py.server._HTTP_HEADER_TIMEOUT_SECONDS", 0.15):
+                bot = Bot(FakeAPI(), webhook_secret="configured-secret")
+                await bot.start(mode="webhook", host="127.0.0.1", port=0)
+                port = bot._server.httpd.server_address[1]
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+                        request_line = b"GET /healthz HTTP/1.1\r\n"
+                        for byte in request_line:
+                            try:
+                                client.sendall(bytes([byte]))
+                            except OSError:
+                                break
+                            time.sleep(0.025)
+                        client.settimeout(2)
+                        self.assertEqual(client.recv(4096), b"")
+                    self.assertEqual(len(bot.queue), 0)
+
+                    update = {"update_id": 811, "message": {"chat": {"id": 5}, "text": "ok"}}
+                    body = json.dumps(update, separators=(",", ":")).encode()
+                    client = HTTPConnection("127.0.0.1", port, timeout=2)
+                    client.putrequest("POST", "/telegram/webhook")
+                    client.putheader("Content-Length", str(len(body)))
+                    client.putheader("X-Telegram-Bot-Api-Secret-Token", "configured-secret")
+                    client.endheaders()
+                    for byte in body:
+                        client.send(bytes([byte]))
+                        time.sleep(0.01)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 202)
+                    response.read()
+                    client.close()
+                    self.assertEqual(len(bot.queue), 1)
+                finally:
+                    await bot.shutdown()
 
         asyncio.run(run())
 
@@ -2045,6 +2181,81 @@ class PythonParityTests(unittest.TestCase):
         self.assertEqual(runtime["mode"], "polling")
         self.assertEqual(runtime["webhook_path"], "/updates")
         self.assertEqual((runtime["host"], runtime["port"]), ("0.0.0.0", 9090))
+
+    def test_runtime_cli_overrides_map_to_python_config_and_win_precedence(self):
+        from ll_py.cli import _apply_runtime_overrides, _bot_from_config, main
+
+        config = {
+            "listen": "127.0.0.1:8080",
+            "telegram": {"token": "toml-token"},
+            "security": {"webhook_secret": "toml-secret"},
+        }
+        with patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "env-token",
+                "TELEGRAM_WEBHOOK_SECRET": "env-secret",
+            },
+        ):
+            effective = _apply_runtime_overrides(
+                config,
+                listen="0.0.0.0:9090",
+                token="cli-token",
+                secret="cli-secret",
+            )
+            with patch.object(
+                Bot, "from_token", side_effect=lambda *_a, **_k: Bot(FakeAPI())
+            ) as factory:
+                _bot_from_config(effective, schema=SCHEMA)
+            self.assertEqual(factory.call_args.args[0], "cli-token")
+            self.assertEqual(factory.call_args.kwargs["webhook_secret"], "cli-secret")
+            self.assertEqual(effective["listen"], "0.0.0.0:9090")
+            self.assertEqual(config["listen"], "127.0.0.1:8080")
+
+            with patch.object(
+                Bot, "from_token", side_effect=lambda *_a, **_k: Bot(FakeAPI())
+            ) as env_factory:
+                _bot_from_config(config, schema=SCHEMA)
+            self.assertEqual(env_factory.call_args.args[0], "env-token")
+            self.assertEqual(
+                env_factory.call_args.kwargs["webhook_secret"], "env-secret"
+            )
+
+        with patch("ll_py.cli._run_default", return_value=0) as run_default:
+            self.assertEqual(
+                main(
+                    [
+                        "--listen", "127.0.0.1:9999", "--token", "cli-token",
+                        "--secret", "cli-secret", "run",
+                    ]
+                ),
+                0,
+            )
+        run_default.assert_called_once_with(
+            None, listen="127.0.0.1:9999", token="cli-token", secret="cli-secret"
+        )
+
+        with patch("ll_py.cli._load_config", return_value=config), patch(
+            "ll_py.cli._execute_entrypoint", return_value=0
+        ) as execute:
+            self.assertEqual(
+                main(
+                    ["--webhook", "127.0.0.1:9091", "--token", "t", "--secret", "s",
+                     "example.py", "app-arg", "value"]
+                ),
+                0,
+            )
+        self.assertEqual(execute.call_args.args[1], ["app-arg", "value"])
+        self.assertEqual(execute.call_args.args[2]["listen"], "127.0.0.1:9091")
+        self.assertEqual(execute.call_args.args[2]["_cli_token"], "t")
+        self.assertEqual(execute.call_args.args[2]["_cli_secret"], "s")
+
+        for bad_listen in ("", "host", "host:nope", "host:65536"):
+            with self.subTest(listen=bad_listen), self.assertRaises(ValueError):
+                _apply_runtime_overrides(config, listen=bad_listen)
+        for key in ("token", "secret"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                _apply_runtime_overrides(config, **{key: ""})
 
 
 if __name__ == "__main__":
